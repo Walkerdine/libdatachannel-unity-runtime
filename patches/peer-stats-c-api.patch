@@ -1,0 +1,43 @@
+diff --git a/include/rtc/rtc.h b/include/rtc/rtc.h
+index 247f16b..8e4a921 100644
+--- a/include/rtc/rtc.h
++++ b/include/rtc/rtc.h
+@@ -254,6 +254,14 @@ RTC_C_EXPORT int rtcGetSelectedCandidatePair(int pc, char *local, int localSize,
+ 
+ RTC_C_EXPORT bool rtcIsNegotiationNeeded(int pc);
+ 
++typedef struct {
++	uint64_t bytesSent;
++	uint64_t bytesReceived;
++	int64_t rttMs; // -1 if unavailable
++} rtcPeerStats;
++
++RTC_C_EXPORT int rtcGetPeerConnectionStats(int pc, rtcPeerStats *stats);
++
+ RTC_C_EXPORT int rtcGetMaxDataChannelStream(int pc);
+ RTC_C_EXPORT int rtcGetRemoteMaxMessageSize(int pc);
+ 
+diff --git a/src/capi.cpp b/src/capi.cpp
+index b406154..a9e30c2 100644
+--- a/src/capi.cpp
++++ b/src/capi.cpp
+@@ -743,6 +743,19 @@ bool rtcIsNegotiationNeeded(int pc) {
+ 	                                                                                     : false;
+ }
+ 
++int rtcGetPeerConnectionStats(int pc, rtcPeerStats *stats) {
++	return wrap([&] {
++		if (!stats)
++			throw std::invalid_argument("Unexpected null pointer for stats");
++		auto peerConnection = getPeerConnection(pc);
++		stats->bytesSent = static_cast<uint64_t>(peerConnection->bytesSent());
++		stats->bytesReceived = static_cast<uint64_t>(peerConnection->bytesReceived());
++		auto rtt = peerConnection->rtt();
++		stats->rttMs = rtt.has_value() ? static_cast<int64_t>(rtt->count()) : -1;
++		return RTC_ERR_SUCCESS;
++	});
++}
++
+ int rtcGetMaxDataChannelStream(int pc) {
+ 	return wrap([&] {
+ 		auto peerConnection = getPeerConnection(pc);

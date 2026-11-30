@@ -1,0 +1,255 @@
+cmake_minimum_required(VERSION 3.21)
+
+set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
+
+if(POLICY CMP0077)
+    cmake_policy(SET CMP0077 NEW)
+endif()
+if(POLICY CMP0091)
+    cmake_policy(SET CMP0091 NEW)
+endif()
+
+project(libdatachannel-unity-runtime
+    VERSION 0.25.0
+    DESCRIPTION "Self-contained native libdatachannel build for Unity (Windows, UWP, Linux, macOS, iOS, tvOS, visionOS, Android)"
+    LANGUAGES C CXX)
+
+option(DC_UNITY_BUILD_STATIC "Build datachannel as a static library (enabled automatically for iOS, tvOS, visionOS)" OFF)
+option(DC_UNITY_STATIC_RUNTIME "Statically link C/C++ runtime (MSVC /MT on Windows Desktop, libstdc++/libgcc on Linux)" ON)
+option(DC_UNITY_STATIC_OPENSSL "Statically link OpenSSL into the plugin binary" ON)
+option(DC_UNITY_ENABLE_MEDIA "Enable WebRTC Media / SRTP / RTP Track support (links static libsrtp2)" ON)
+option(DC_UNITY_FETCH_LIBDATACHANNEL "Fetch libdatachannel via FetchContent if deps/libdatachannel is absent" OFF)
+set(DC_UNITY_LIBDATACHANNEL_TAG "v0.25.0" CACHE STRING "libdatachannel git tag used when fetching")
+set(DC_UNITY_LIBDATACHANNEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libdatachannel" CACHE PATH "Path to libdatachannel source tree")
+
+set(DC_UNITY_APPLE_EMBEDDED OFF)
+if(IOS OR CMAKE_SYSTEM_NAME STREQUAL "tvOS" OR CMAKE_SYSTEM_NAME STREQUAL "visionOS")
+    set(DC_UNITY_APPLE_EMBEDDED ON)
+    set(DC_UNITY_BUILD_STATIC ON)
+    set(CMAKE_C_VISIBILITY_PRESET hidden)
+    set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+    set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+    # Prevent C tentative COMMON symbols (e.g. usrsctp globals) that ld -r -exported_symbol cannot localize.
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:-fno-common>)
+endif()
+
+set(DC_UNITY_IS_UWP OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
+    set(DC_UNITY_IS_UWP ON)
+    # UWP / Windows Store DLLs must use the dynamic UWP C runtime (/MD).
+    set(DC_UNITY_STATIC_RUNTIME OFF)
+endif()
+
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# Configure static runtime before adding subdirectories so usrsctp, libjuice, and libdatachannel inherit it.
+if(MSVC AND DC_UNITY_STATIC_RUNTIME)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+if(DC_UNITY_STATIC_OPENSSL)
+    set(OPENSSL_USE_STATIC_LIBS ON CACHE BOOL "" FORCE)
+    if(MSVC AND DC_UNITY_STATIC_RUNTIME)
+        set(OPENSSL_MSVC_STATIC_RT ON CACHE BOOL "" FORCE)
+    endif()
+    # Pin static OpenSSL paths before add_subdirectory so libsrtp2 (configured before
+    # libdatachannel's own Apple OpenSSL block) never resolves Homebrew's shared OpenSSL.
+    if(APPLE AND DEFINED OPENSSL_ROOT_DIR AND EXISTS "${OPENSSL_ROOT_DIR}")
+        if(EXISTS "${OPENSSL_ROOT_DIR}/include")
+            set(OPENSSL_INCLUDE_DIR "${OPENSSL_ROOT_DIR}/include" CACHE PATH "" FORCE)
+        endif()
+        if(EXISTS "${OPENSSL_ROOT_DIR}/lib/libcrypto.a")
+            set(OPENSSL_CRYPTO_LIBRARY "${OPENSSL_ROOT_DIR}/lib/libcrypto.a" CACHE FILEPATH "" FORCE)
+        endif()
+        if(EXISTS "${OPENSSL_ROOT_DIR}/lib/libssl.a")
+            set(OPENSSL_SSL_LIBRARY "${OPENSSL_ROOT_DIR}/lib/libssl.a" CACHE FILEPATH "" FORCE)
+        endif()
+    endif()
+endif()
+
+# Configure libdatachannel: DataChannels + WebSockets + Media/SRTP (configurable),
+# all internal submodules (libjuice, usrsctp, libsrtp2, plog) built statically.
+if(DC_UNITY_BUILD_STATIC)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+else()
+    set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
+endif()
+set(BUILD_SHARED_DEPS_LIBS OFF CACHE BOOL "" FORCE)
+if(DC_UNITY_ENABLE_MEDIA)
+    set(NO_MEDIA OFF CACHE BOOL "" FORCE)
+    set(LIBSRTP_TEST_APPS OFF CACHE BOOL "" FORCE)
+    set(ENABLE_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
+else()
+    set(NO_MEDIA ON CACHE BOOL "" FORCE)
+endif()
+set(NO_WEBSOCKET OFF CACHE BOOL "" FORCE)
+set(NO_EXAMPLES ON CACHE BOOL "" FORCE)
+set(NO_TESTS ON CACHE BOOL "" FORCE)
+set(USE_GNUTLS OFF CACHE BOOL "" FORCE)
+set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
+set(USE_NICE OFF CACHE BOOL "" FORCE)
+set(PREFER_SYSTEM_LIB OFF CACHE BOOL "" FORCE)
+set(CAPI_STDCALL OFF CACHE BOOL "" FORCE)
+
+option(DC_UNITY_PATCH_LOCAL_SUBMODULE "Allow CMake to patch local deps/libdatachannel in-place (required patches: peer-stats-c-api.patch and on Windows windows-root-ca.patch)" OFF)
+
+set(_dc_required_patches "")
+set(_dc_optional_patches "")
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/windows-root-ca.patch")
+    list(APPEND _dc_required_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/windows-root-ca.patch")
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/peer-stats-c-api.patch")
+    list(APPEND _dc_optional_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/peer-stats-c-api.patch")
+endif()
+
+if(NOT DC_UNITY_FETCH_LIBDATACHANNEL AND EXISTS "${DC_UNITY_LIBDATACHANNEL_DIR}/CMakeLists.txt")
+    message(STATUS "dc-unity: using local libdatachannel at ${DC_UNITY_LIBDATACHANNEL_DIR}")
+    set(_dc_patch_check_only ON)
+    if(DC_UNITY_PATCH_LOCAL_SUBMODULE)
+        set(_dc_patch_check_only OFF)
+    endif()
+
+    if(_dc_required_patches)
+        execute_process(
+            COMMAND "${CMAKE_COMMAND}"
+                "-DPATCH_FILES=${_dc_required_patches}"
+                "-DWORK_DIR=${DC_UNITY_LIBDATACHANNEL_DIR}"
+                "-DCHECK_ONLY=${_dc_patch_check_only}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply-patch.cmake"
+            RESULT_VARIABLE dc_patch_res
+        )
+        if(NOT dc_patch_res EQUAL 0)
+            message(FATAL_ERROR
+                "dc-unity: windows-root-ca.patch is required for Windows TLS root CA verification. "
+                "Apply patches/windows-root-ca.patch to ${DC_UNITY_LIBDATACHANNEL_DIR}, pass "
+                "-DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON, or pass -DDC_UNITY_FETCH_LIBDATACHANNEL=ON.")
+        endif()
+    endif()
+
+    if(_dc_optional_patches)
+        execute_process(
+            COMMAND "${CMAKE_COMMAND}"
+                "-DPATCH_FILES=${_dc_optional_patches}"
+                "-DWORK_DIR=${DC_UNITY_LIBDATACHANNEL_DIR}"
+                "-DCHECK_ONLY=${_dc_patch_check_only}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply-patch.cmake"
+            RESULT_VARIABLE dc_opt_patch_res
+        )
+        if(NOT dc_opt_patch_res EQUAL 0)
+            message(WARNING
+                "dc-unity: peer-stats-c-api.patch is not applied to ${DC_UNITY_LIBDATACHANNEL_DIR}; "
+                "native rtcGetPeerConnectionStats will be omitted. Pass -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON to enable it.")
+        endif()
+    endif()
+
+    add_subdirectory("${DC_UNITY_LIBDATACHANNEL_DIR}" "${CMAKE_BINARY_DIR}/libdatachannel" EXCLUDE_FROM_ALL)
+else()
+    include(FetchContent)
+    message(STATUS "dc-unity: fetching libdatachannel ${DC_UNITY_LIBDATACHANNEL_TAG}")
+    set(_dc_all_fetch_patches ${_dc_required_patches} ${_dc_optional_patches})
+    set(DC_UNITY_FETCH_PATCH_ARGS "")
+    if(_dc_all_fetch_patches)
+        set(DC_UNITY_FETCH_PATCH_ARGS
+            PATCH_COMMAND "${CMAKE_COMMAND}"
+                "-DPATCH_FILES=${_dc_all_fetch_patches}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply-patch.cmake")
+    endif()
+    FetchContent_Declare(
+        libdatachannel
+        GIT_REPOSITORY https://github.com/paullouisageneau/libdatachannel.git
+        GIT_TAG "${DC_UNITY_LIBDATACHANNEL_TAG}"
+        GIT_SHALLOW TRUE
+        GIT_SUBMODULES_RECURSE TRUE
+        ${DC_UNITY_FETCH_PATCH_ARGS}
+    )
+    FetchContent_MakeAvailable(libdatachannel)
+endif()
+
+# Ensure the datachannel target is built as part of the default ALL target.
+add_custom_target(dc-unity-plugin ALL DEPENDS datachannel)
+
+set_target_properties(datachannel PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/artifacts"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/artifacts"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/artifacts"
+)
+
+foreach(cfg IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+    string(TOUPPER "${cfg}" cfg_upper)
+    set_target_properties(datachannel PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY_${cfg_upper} "${CMAKE_BINARY_DIR}/artifacts"
+        LIBRARY_OUTPUT_DIRECTORY_${cfg_upper} "${CMAKE_BINARY_DIR}/artifacts"
+        ARCHIVE_OUTPUT_DIRECTORY_${cfg_upper} "${CMAKE_BINARY_DIR}/artifacts"
+    )
+endforeach()
+
+if(DC_UNITY_IS_UWP)
+    # UWP links WindowsApp.lib automatically; static OpenSSL 3 needs BCrypt (desktop Crypt32/User32 are forbidden in UWP).
+    target_link_libraries(datachannel PRIVATE bcrypt)
+    # Visual Studio UWP (.vcxproj) enables /sdl by default, promoting C4703 in upstream usrsctp to a hard error.
+    if(TARGET usrsctp)
+        target_compile_options(usrsctp PRIVATE /wd4703)
+    endif()
+elseif(WIN32)
+    # Static OpenSSL 3 on Windows Desktop needs Crypt32 and BCrypt in addition to ws2_32.
+    target_link_libraries(datachannel PRIVATE crypt32 bcrypt advapi32 user32)
+elseif(DC_UNITY_APPLE_EMBEDDED)
+    # Static archive for Unity iOS / tvOS / visionOS ([DllImport("__Internal")]);
+    # CI merges libdatachannel.a + libjuice + libusrsctp + libsrtp2 (when enabled) + libssl.a + libcrypto.a via libtool.
+    set_target_properties(datachannel PROPERTIES
+        VERSION ""
+        SOVERSION ""
+    )
+elseif(APPLE)
+    # macOS Universal 2 dylib with @loader_path install name and rtc*-only symbol visibility.
+    set_target_properties(datachannel PROPERTIES
+        VERSION ""
+        SOVERSION ""
+        INSTALL_NAME_DIR "@loader_path"
+        BUILD_WITH_INSTALL_NAME_DIR ON
+    )
+    if(NOT DC_UNITY_BUILD_STATIC)
+        target_link_options(datachannel PRIVATE
+            -Wl,-exported_symbol,_rtc*
+        )
+    endif()
+elseif(ANDROID)
+    # Android shared plugin: c++_static STL, 16 KB page alignment (Android 15+ Google Play),
+    # and rtc*-only symbol visibility via version script.
+    set_target_properties(datachannel PROPERTIES
+        VERSION ""
+        SOVERSION ""
+        NO_SONAME OFF
+    )
+    target_link_libraries(datachannel PRIVATE ${CMAKE_DL_LIBS} log)
+    if(NOT DC_UNITY_BUILD_STATIC)
+        target_link_options(datachannel PRIVATE
+            -Wl,--exclude-libs,ALL
+            -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/datachannel.map
+            -Wl,-z,noexecstack
+            -Wl,-z,max-page-size=16384
+        )
+    endif()
+elseif(UNIX)
+    # Linux x64 shared plugin: unversioned libdatachannel.so, static libstdc++/libgcc,
+    # and rtc*-only symbol visibility so static OpenSSL never collides with UnityPlayer.
+    set_target_properties(datachannel PROPERTIES
+        VERSION ""
+        SOVERSION ""
+        NO_SONAME OFF
+    )
+    if(DC_UNITY_STATIC_OPENSSL)
+        target_link_libraries(datachannel PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+    if(DC_UNITY_STATIC_RUNTIME)
+        target_link_options(datachannel PRIVATE -static-libstdc++ -static-libgcc)
+    endif()
+    if(NOT DC_UNITY_BUILD_STATIC)
+        target_link_options(datachannel PRIVATE
+            -Wl,--exclude-libs,ALL
+            -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/datachannel.map
+            -Wl,-z,noexecstack
+        )
+    endif()
+endif()

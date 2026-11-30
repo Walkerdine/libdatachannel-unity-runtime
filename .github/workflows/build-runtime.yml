@@ -1,0 +1,1169 @@
+name: Build & Release Native Runtime
+
+permissions:
+  contents: read
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      libdatachannel_tag:
+        description: 'libdatachannel git tag to build (defaults to v0.25.0)'
+        required: false
+        default: 'v0.25.0'
+        type: string
+      enable_media:
+        description: 'Enable WebRTC Media / SRTP / RTP Track support (links static libsrtp2)'
+        required: false
+        default: true
+        type: boolean
+      publish_release_tag:
+        description: 'Optional GitHub Release tag to create/update (leave empty to upload workflow artifacts only)'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: build-runtime-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  LIBDATACHANNEL_TAG: ${{ inputs.libdatachannel_tag || 'v0.25.0' }}
+  ENABLE_MEDIA: ${{ format('{0}', inputs.enable_media) != 'false' && 'ON' || 'OFF' }}
+  OPENSSL_VERSION: '3.5.0'
+  OPENSSL_SHA256: '344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0'
+  ANDROID_API_LEVEL: '24'
+
+jobs:
+  # ===========================================================================
+  # Windows Desktop & Editor (x86_64, x86, ARM64 datachannel.dll)
+  # ===========================================================================
+  build-windows:
+    name: Windows ${{ matrix.arch }} (datachannel.dll)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            vs_arch: x64
+            vcpkg_triplet: x64-windows-static
+            artifact: datachannel-win-x64
+          - arch: x86
+            vs_arch: Win32
+            vcpkg_triplet: x86-windows-static
+            artifact: datachannel-win-x86
+          - arch: arm64
+            vs_arch: ARM64
+            vcpkg_triplet: arm64-windows-static
+            artifact: datachannel-win-arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Ensure libdatachannel is at requested tag
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:LIBDATACHANNEL_TAG
+          $versionFile = "deps/libdatachannel/include/rtc/version.h"
+          $expectedVersion = $tag.TrimStart('v')
+          $needsFetch = $true
+          if (Test-Path $versionFile) {
+            $content = Get-Content $versionFile -Raw
+            if ($content -match [regex]::Escape("`"$expectedVersion`"")) {
+              $needsFetch = $false
+              Write-Host "deps/libdatachannel already matches $tag"
+            }
+          }
+          if ($needsFetch) {
+            Write-Host "Cloning libdatachannel $tag..."
+            if (Test-Path "deps/libdatachannel") { Remove-Item -Recurse -Force "deps/libdatachannel" }
+            New-Item -ItemType Directory -Force -Path "deps" | Out-Null
+            git clone --depth 1 --branch $tag --recurse-submodules --shallow-submodules https://github.com/paullouisageneau/libdatachannel.git deps/libdatachannel
+          }
+
+      - name: Apply Windows Root CA TLS verification patch
+        shell: pwsh
+        run: |
+          $patch = (Resolve-Path "patches/windows-root-ca.patch").Path
+          git -C deps/libdatachannel apply --ignore-whitespace --reverse --check $patch 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Windows Root CA patch already applied."
+          } else {
+            git -C deps/libdatachannel apply --ignore-whitespace --check $patch
+            if ($LASTEXITCODE -ne 0) { throw "Failed to verify Windows Root CA patch cleanly against deps/libdatachannel." }
+            git -C deps/libdatachannel apply --ignore-whitespace $patch
+            if ($LASTEXITCODE -ne 0) { throw "Failed to apply Windows Root CA patch." }
+            Write-Host "Applied Windows Root CA TLS verification patch."
+          }
+
+      - name: Resolve Visual Studio generator & dumpbin
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vsVer = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+          if (-not $vsPath) { throw "Visual Studio C++ build tools not found." }
+          $major = [int]($vsVer.Split('.')[0])
+          $gen = switch ($major) {
+            17 { "Visual Studio 17 2022" }
+            18 { "Visual Studio 18 2026" }
+            default { "Visual Studio 17 2022" }
+          }
+          Write-Host "Using generator: $gen ($vsPath)"
+          "VS_GENERATOR=$gen" >> $env:GITHUB_ENV
+
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $envLines = cmd /c "`"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed." }
+          foreach ($line in $envLines) {
+            if ($line -match '^PATH=(.*)$') {
+              ($matches[1] -split ';') | Where-Object { $_ } | ForEach-Object { $_ >> $env:GITHUB_PATH }
+            }
+          }
+
+      - name: Cache vcpkg static OpenSSL binaries (${{ matrix.arch }})
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-win-${{ matrix.arch }}-static-openssl-v1-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: |
+            vcpkg-win-${{ matrix.arch }}-static-openssl-v1-
+
+      - name: Install static OpenSSL via vcpkg (${{ matrix.vcpkg_triplet }})
+        shell: pwsh
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-cache
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "openssl:${{ matrix.vcpkg_triplet }}"
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed." }
+
+      - name: Configure & build datachannel.dll (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . -B "build-win-${{ matrix.arch }}" `
+            -G "$env:VS_GENERATOR" `
+            -A "${{ matrix.vs_arch }}" `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            "-DVCPKG_TARGET_TRIPLET=${{ matrix.vcpkg_triplet }}" `
+            "-DDC_UNITY_STATIC_RUNTIME=ON" `
+            "-DDC_UNITY_STATIC_OPENSSL=ON" `
+            "-DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON" `
+            "-DDC_UNITY_ENABLE_MEDIA=$env:ENABLE_MEDIA"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
+          cmake --build "build-win-${{ matrix.arch }}" --config Release --target datachannel --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed." }
+
+      - name: Verify DLL dependencies and exports
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dll = "build-win-${{ matrix.arch }}/artifacts/datachannel.dll"
+          if (-not (Test-Path $dll)) { throw "Missing $dll" }
+
+          $deps = & dumpbin /dependents $dll
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed." }
+          $deps | Write-Host
+
+          $forbidden = @('libssl', 'libcrypto', 'vcruntime', 'msvcp', 'ucrtbase', 'api-ms-win-crt')
+          $joined = ($deps -join "`n").ToLowerInvariant()
+          foreach ($bad in $forbidden) {
+            if ($joined -match $bad) {
+              throw "Forbidden dynamic dependency '$bad' found in datachannel.dll"
+            }
+          }
+
+          $exports = (& dumpbin /exports $dll) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin /exports failed." }
+          if ($exports -notmatch 'rtcCreatePeerConnection') {
+            throw "Expected C API export rtcCreatePeerConnection not found in datachannel.dll"
+          }
+          if ($env:ENABLE_MEDIA -eq 'ON') {
+            foreach ($sym in @('rtcAddTrackEx', 'rtcSetFrameCallback', 'rtcSetOpusPacketizer', 'rtcSetVP8Depacketizer')) {
+              if ($exports -notmatch $sym) {
+                throw "Expected media C API export $sym not found in datachannel.dll"
+              }
+            }
+          }
+
+      - name: Upload Windows ${{ matrix.arch }} binary
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact }}
+          path: build-win-${{ matrix.arch }}/artifacts/datachannel.dll
+          if-no-files-found: error
+
+  # ===========================================================================
+  # UWP / WSA (x86_64, ARM64, x86 datachannel.dll — HoloLens 2, Windows Store)
+  # ===========================================================================
+  build-uwp:
+    name: UWP ${{ matrix.arch }} (datachannel.dll)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            vs_arch: x64
+            vcpkg_triplet: x64-uwp-static-md
+            artifact: datachannel-uwp-x64
+          - arch: arm64
+            vs_arch: ARM64
+            vcpkg_triplet: arm64-uwp-static-md
+            artifact: datachannel-uwp-arm64
+          - arch: x86
+            vs_arch: Win32
+            vcpkg_triplet: x86-uwp-static-md
+            artifact: datachannel-uwp-x86
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Ensure libdatachannel is at requested tag
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:LIBDATACHANNEL_TAG
+          $versionFile = "deps/libdatachannel/include/rtc/version.h"
+          $expectedVersion = $tag.TrimStart('v')
+          $needsFetch = $true
+          if (Test-Path $versionFile) {
+            $content = Get-Content $versionFile -Raw
+            if ($content -match [regex]::Escape("`"$expectedVersion`"")) {
+              $needsFetch = $false
+              Write-Host "deps/libdatachannel already matches $tag"
+            }
+          }
+          if ($needsFetch) {
+            Write-Host "Cloning libdatachannel $tag..."
+            if (Test-Path "deps/libdatachannel") { Remove-Item -Recurse -Force "deps/libdatachannel" }
+            New-Item -ItemType Directory -Force -Path "deps" | Out-Null
+            git clone --depth 1 --branch $tag --recurse-submodules --shallow-submodules https://github.com/paullouisageneau/libdatachannel.git deps/libdatachannel
+          }
+
+      - name: Apply Windows Root CA patch (desktop-guarded for UWP safety)
+        shell: pwsh
+        run: |
+          $patch = (Resolve-Path "patches/windows-root-ca.patch").Path
+          git -C deps/libdatachannel apply --ignore-whitespace --reverse --check $patch 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            git -C deps/libdatachannel apply --ignore-whitespace --check $patch
+            if ($LASTEXITCODE -ne 0) { throw "Failed to verify Windows Root CA patch." }
+            git -C deps/libdatachannel apply --ignore-whitespace $patch
+            if ($LASTEXITCODE -ne 0) { throw "Failed to apply Windows Root CA patch." }
+          }
+
+      - name: Resolve Visual Studio generator & dumpbin
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vsVer = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+          if (-not $vsPath) { throw "Visual Studio not found." }
+          $major = [int]($vsVer.Split('.')[0])
+          $gen = switch ($major) {
+            17 { "Visual Studio 17 2022" }
+            18 { "Visual Studio 18 2026" }
+            default { "Visual Studio 17 2022" }
+          }
+          Write-Host "Using generator: $gen ($vsPath)"
+          "VS_GENERATOR=$gen" >> $env:GITHUB_ENV
+
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $envLines = cmd /c "`"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed." }
+          foreach ($line in $envLines) {
+            if ($line -match '^PATH=(.*)$') {
+              ($matches[1] -split ';') | Where-Object { $_ } | ForEach-Object { $_ >> $env:GITHUB_PATH }
+            }
+          }
+
+      - name: Cache vcpkg static UWP OpenSSL binaries (${{ matrix.arch }})
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-uwp-${{ matrix.arch }}-static-md-openssl-v1-${{ hashFiles('CMakeLists.txt', 'cmake/triplets/*.cmake') }}
+          restore-keys: |
+            vcpkg-uwp-${{ matrix.arch }}-static-md-openssl-v1-
+
+      - name: Install static OpenSSL for UWP (${{ matrix.vcpkg_triplet }})
+        shell: pwsh
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-cache
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          $tripletsDir = (Resolve-Path "cmake/triplets").Path
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "openssl:${{ matrix.vcpkg_triplet }}" "--overlay-triplets=$tripletsDir"
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed." }
+
+      - name: Configure & build UWP datachannel.dll (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $tripletsDir = (Resolve-Path "cmake/triplets").Path
+          cmake -S . -B "build-uwp-${{ matrix.arch }}" `
+            -G "$env:VS_GENERATOR" `
+            -A "${{ matrix.vs_arch }}" `
+            "-DCMAKE_SYSTEM_NAME=WindowsStore" `
+            "-DCMAKE_SYSTEM_VERSION=10.0" `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            "-DVCPKG_OVERLAY_TRIPLETS=$tripletsDir" `
+            "-DVCPKG_TARGET_TRIPLET=${{ matrix.vcpkg_triplet }}" `
+            "-DDC_UNITY_STATIC_RUNTIME=OFF" `
+            "-DDC_UNITY_STATIC_OPENSSL=ON" `
+            "-DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON" `
+            "-DDC_UNITY_ENABLE_MEDIA=$env:ENABLE_MEDIA"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
+          cmake --build "build-uwp-${{ matrix.arch }}" --config Release --target datachannel --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed." }
+
+      - name: Verify UWP DLL dependencies and exports
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dll = "build-uwp-${{ matrix.arch }}/artifacts/datachannel.dll"
+          if (-not (Test-Path $dll)) { throw "Missing $dll" }
+
+          $deps = & dumpbin /dependents $dll
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed." }
+          $deps | Write-Host
+
+          # UWP DLLs must use dynamic UWP CRT (*_app.dll) and must not link desktop-only DLLs, desktop CRT, or dynamic OpenSSL.
+          # Note: WindowsApp.lib legally forwards UWP-approved CryptoAPI calls (used by OpenSSL 3) to CRYPT32.dll.
+          $forbidden = @('libssl', 'libcrypto', 'user32.dll', 'kernel32.dll', 'advapi32.dll', 'vcruntime140.dll', 'msvcp140.dll')
+          $joined = ($deps -join "`n").ToLowerInvariant()
+          foreach ($bad in $forbidden) {
+            if ($joined -match [regex]::Escape($bad)) {
+              throw "Forbidden dynamic dependency '$bad' found in UWP datachannel.dll"
+            }
+          }
+
+          $exports = (& dumpbin /exports $dll) -join "`n"
+          if ($exports -notmatch 'rtcCreatePeerConnection') {
+            throw "Expected C API export rtcCreatePeerConnection not found in UWP datachannel.dll"
+          }
+          if ($env:ENABLE_MEDIA -eq 'ON') {
+            foreach ($sym in @('rtcAddTrackEx', 'rtcSetFrameCallback', 'rtcSetOpusPacketizer', 'rtcSetVP8Depacketizer')) {
+              if ($exports -notmatch $sym) {
+                throw "Expected media C API export $sym not found in UWP datachannel.dll"
+              }
+            }
+          }
+
+      - name: Upload UWP ${{ matrix.arch }} binary
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact }}
+          path: build-uwp-${{ matrix.arch }}/artifacts/datachannel.dll
+          if-no-files-found: error
+
+  # ===========================================================================
+  # Linux x86_64 & ARM64 (libdatachannel.so — Client, Editor, Headless Server)
+  # ===========================================================================
+  build-linux:
+    name: Linux ${{ matrix.arch }} (libdatachannel.so)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            cross: false
+            artifact: datachannel-linux-x64
+          - arch: arm64
+            cross: true
+            artifact: datachannel-linux-arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Ensure libdatachannel is at requested tag
+        run: |
+          TAG="${LIBDATACHANNEL_TAG}"
+          EXPECTED="${TAG#v}"
+          VERSION_FILE="deps/libdatachannel/include/rtc/version.h"
+          if [ -f "$VERSION_FILE" ] && grep -q "\"${EXPECTED}\"" "$VERSION_FILE"; then
+            echo "deps/libdatachannel already matches ${TAG}"
+          else
+            rm -rf deps/libdatachannel
+            mkdir -p deps
+            git clone --depth 1 --branch "${TAG}" --recurse-submodules --shallow-submodules https://github.com/paullouisageneau/libdatachannel.git deps/libdatachannel
+          fi
+
+      - name: Install build dependencies (x86_64)
+        if: ${{ !matrix.cross }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev
+
+      - name: Install cross-compile dependencies (ARM64)
+        if: ${{ matrix.cross }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build perl make gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+      - name: Cache static OpenSSL for Linux ARM64
+        if: ${{ matrix.cross }}
+        id: cache-openssl-linux-arm64
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/openssl-linux-arm64
+          key: openssl-${{ env.OPENSSL_VERSION }}-linux-arm64-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+
+      - name: Build static OpenSSL for Linux ARM64
+        if: ${{ matrix.cross && steps.cache-openssl-linux-arm64.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          WORK="${RUNNER_TEMP}/openssl-build-linux-arm64"
+          OUT="${RUNNER_TEMP}/openssl-linux-arm64"
+          mkdir -p "$WORK"
+          cd "$WORK"
+
+          curl -fsSL --retry 3 "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" -o openssl.tar.gz
+          echo "${OPENSSL_SHA256}  openssl.tar.gz" | sha256sum -c -
+          tar -xzf openssl.tar.gz
+          cd "openssl-${OPENSSL_VERSION}"
+
+          CROSS_COMPILE=aarch64-linux-gnu- ./Configure linux-aarch64 \
+            no-shared no-tests no-apps no-docs -fPIC \
+            --prefix="$OUT" --libdir=lib
+          make -j"$(nproc)" build_libs
+          make install_dev
+
+      - name: Configure & build libdatachannel.so (x86_64)
+        if: ${{ !matrix.cross }}
+        run: |
+          cmake -S . -B build-linux-x86_64 \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DDC_UNITY_STATIC_RUNTIME=ON \
+            -DDC_UNITY_STATIC_OPENSSL=ON \
+            -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON \
+            -DDC_UNITY_ENABLE_MEDIA="${ENABLE_MEDIA}"
+          cmake --build build-linux-x86_64 --target datachannel --parallel
+
+      - name: Configure & build libdatachannel.so (ARM64)
+        if: ${{ matrix.cross }}
+        run: |
+          OPENSSL_ARM64="${RUNNER_TEMP}/openssl-linux-arm64"
+          cmake -S . -B build-linux-arm64 \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_FIND_ROOT_PATH="${OPENSSL_ARM64}" \
+            -DOPENSSL_ROOT_DIR="${OPENSSL_ARM64}" \
+            -DOPENSSL_INCLUDE_DIR="${OPENSSL_ARM64}/include" \
+            -DOPENSSL_CRYPTO_LIBRARY="${OPENSSL_ARM64}/lib/libcrypto.a" \
+            -DOPENSSL_SSL_LIBRARY="${OPENSSL_ARM64}/lib/libssl.a" \
+            -DDC_UNITY_STATIC_RUNTIME=ON \
+            -DDC_UNITY_STATIC_OPENSSL=ON \
+            -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON \
+            -DDC_UNITY_ENABLE_MEDIA="${ENABLE_MEDIA}"
+          cmake --build build-linux-arm64 --target datachannel --parallel
+
+      - name: Strip and verify dependencies & symbol visibility
+        run: |
+          set -euo pipefail
+          SO="build-linux-${{ matrix.arch }}/artifacts/libdatachannel.so"
+          test -f "$SO"
+
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            STRIP_BIN="aarch64-linux-gnu-strip"
+            READELF_BIN="aarch64-linux-gnu-readelf"
+            NM_BIN="aarch64-linux-gnu-nm"
+          else
+            STRIP_BIN="strip"
+            READELF_BIN="readelf"
+            NM_BIN="nm"
+          fi
+
+          "$STRIP_BIN" --strip-unneeded "$SO"
+
+          echo "=== NEEDED libraries ==="
+          "$READELF_BIN" -d "$SO" | grep NEEDED || true
+          if "$READELF_BIN" -d "$SO" | grep NEEDED | grep -E 'libssl|libcrypto|libstdc\+\+|libgcc_s'; then
+            echo "ERROR: Forbidden dynamic dependency found in libdatachannel.so"
+            exit 1
+          fi
+
+          "$NM_BIN" -D --defined-only "$SO" | grep ' T rtcCreatePeerConnection$'
+          if [ "${ENABLE_MEDIA}" = "ON" ]; then
+            "$NM_BIN" -D --defined-only "$SO" | grep ' T rtcAddTrackEx$'
+            "$NM_BIN" -D --defined-only "$SO" | grep ' T rtcSetOpusPacketizer$'
+          fi
+          if "$NM_BIN" -D --defined-only "$SO" | awk '$2 ~ /^[TWDBR]$/ {print $3}' | grep -Ev '^(rtc|_init|_fini|__bss_start|_edata|_end)'; then
+            echo "ERROR: Unexpected non-rtc* symbol exported"
+            exit 1
+          fi
+
+      - name: Upload Linux ${{ matrix.arch }} binary
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact }}
+          path: build-linux-${{ matrix.arch }}/artifacts/libdatachannel.so
+          if-no-files-found: error
+
+  # ===========================================================================
+  # macOS Universal 2 (arm64 + x86_64 libdatachannel.dylib)
+  # ===========================================================================
+  build-macos-universal:
+    name: macOS Universal (libdatachannel.dylib)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Ensure libdatachannel is at requested tag
+        run: |
+          TAG="${LIBDATACHANNEL_TAG}"
+          EXPECTED="${TAG#v}"
+          VERSION_FILE="deps/libdatachannel/include/rtc/version.h"
+          if [ -f "$VERSION_FILE" ] && grep -q "\"${EXPECTED}\"" "$VERSION_FILE"; then
+            echo "deps/libdatachannel already matches ${TAG}"
+          else
+            rm -rf deps/libdatachannel
+            mkdir -p deps
+            git clone --depth 1 --branch "${TAG}" --recurse-submodules --shallow-submodules https://github.com/paullouisageneau/libdatachannel.git deps/libdatachannel
+          fi
+
+      - name: Install ninja
+        run: brew install ninja
+
+      - name: Resolve macOS SDK version
+        id: macos-sdk
+        run: echo "sdk_ver=$(xcrun --sdk macosx --show-sdk-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Universal static OpenSSL for macOS
+        id: cache-openssl-macos
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/openssl-macos-universal
+          key: openssl-${{ env.OPENSSL_VERSION }}-macos-universal-sdk${{ steps.macos-sdk.outputs.sdk_ver }}-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+
+      - name: Build Universal static OpenSSL (arm64 + x86_64)
+        if: steps.cache-openssl-macos.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          NCPU=$(sysctl -n hw.ncpu)
+          WORK="${RUNNER_TEMP}/openssl-build-macos"
+          OUT="${RUNNER_TEMP}/openssl-macos-universal"
+          mkdir -p "$WORK" "$OUT/lib"
+          cd "$WORK"
+
+          curl -fsSL --retry 3 "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" -o openssl.tar.gz
+          echo "${OPENSSL_SHA256}  openssl.tar.gz" | shasum -a 256 -c -
+          tar -xzf openssl.tar.gz
+
+          for ARCH_PAIR in "arm64:darwin64-arm64-cc" "x86_64:darwin64-x86_64-cc"; do
+            ARCH="${ARCH_PAIR%%:*}"
+            TARGET="${ARCH_PAIR##*:}"
+            rm -rf "src-${ARCH}"
+            cp -R "openssl-${OPENSSL_VERSION}" "src-${ARCH}"
+            pushd "src-${ARCH}"
+            ./Configure "$TARGET" no-shared no-tests no-apps no-docs -mmacosx-version-min=11.0 --prefix="$WORK/install-${ARCH}"
+            make -j"$NCPU" build_libs
+            make install_dev
+            popd
+          done
+
+          rm -rf "$OUT/include"
+          cp -R "$WORK/install-arm64/include" "$OUT/include"
+          lipo -create "$WORK/install-arm64/lib/libssl.a" "$WORK/install-x86_64/lib/libssl.a" -output "$OUT/lib/libssl.a"
+          lipo -create "$WORK/install-arm64/lib/libcrypto.a" "$WORK/install-x86_64/lib/libcrypto.a" -output "$OUT/lib/libcrypto.a"
+
+      - name: Configure & build Universal libdatachannel.dylib
+        run: |
+          OPENSSL_MACOS="${RUNNER_TEMP}/openssl-macos-universal"
+          cmake -S . -B build-macos \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DOPENSSL_ROOT_DIR="${OPENSSL_MACOS}" \
+            -DOPENSSL_INCLUDE_DIR="${OPENSSL_MACOS}/include" \
+            -DOPENSSL_CRYPTO_LIBRARY="${OPENSSL_MACOS}/lib/libcrypto.a" \
+            -DOPENSSL_SSL_LIBRARY="${OPENSSL_MACOS}/lib/libssl.a" \
+            -DDC_UNITY_STATIC_OPENSSL=ON \
+            -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON \
+            -DDC_UNITY_ENABLE_MEDIA="${ENABLE_MEDIA}"
+          cmake --build build-macos --target datachannel --parallel
+
+      - name: Verify Universal dylib architectures, dependencies, and exports
+        run: |
+          DYLIB="build-macos/artifacts/libdatachannel.dylib"
+          test -f "$DYLIB"
+          strip -x "$DYLIB"
+
+          echo "=== lipo -info ==="
+          lipo -info "$DYLIB"
+          lipo -info "$DYLIB" | grep -q 'arm64'
+          lipo -info "$DYLIB" | grep -q 'x86_64'
+
+          echo "=== otool -L ==="
+          otool -L "$DYLIB"
+          if otool -L "$DYLIB" | grep -E 'libssl|libcrypto|/opt/homebrew|/usr/local'; then
+            echo "ERROR: Unexpected dynamic library dependency in libdatachannel.dylib"
+            exit 1
+          fi
+
+          echo "=== Exported symbols (per slice) ==="
+          for ARCH in arm64 x86_64; do
+            nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcCreatePeerConnection$'
+            if [ "${ENABLE_MEDIA}" = "ON" ]; then
+              nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcAddTrackEx$'
+              nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcSetOpusPacketizer$'
+            fi
+            if nm -arch "$ARCH" -gU "$DYLIB" | awk '$2 ~ /^[TWDBRSC]$/ {print $3}' | grep -Ev '^_rtc'; then
+              echo "ERROR: Unexpected non-rtc* symbol exported in macOS $ARCH slice"
+              exit 1
+            fi
+          done
+
+      - name: Upload macOS Universal binary
+        uses: actions/upload-artifact@v6
+        with:
+          name: datachannel-macos
+          path: build-macos/artifacts/libdatachannel.dylib
+          if-no-files-found: error
+
+  # ===========================================================================
+  # Apple Embedded Static Libraries: iOS, tvOS, visionOS (arm64 libdatachannel.a)
+  # ===========================================================================
+  build-apple-static:
+    name: ${{ matrix.platform }} arm64 (libdatachannel.a)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: iOS
+            slug: ios
+            ld_platform: ios
+            cmake_system: iOS
+            sdk: iphoneos
+            deployment_target: '13.0'
+            openssl_target: ios64-cross
+            openssl_extra_flags: '-mios-version-min=13.0'
+            artifact: datachannel-ios
+          - platform: tvOS
+            slug: tvos
+            ld_platform: tvos
+            cmake_system: tvOS
+            sdk: appletvos
+            deployment_target: '13.0'
+            openssl_target: tvos64-cross
+            openssl_extra_flags: ''
+            artifact: datachannel-tvos
+          - platform: visionOS
+            slug: visionos
+            ld_platform: xros
+            cmake_system: visionOS
+            sdk: xros
+            deployment_target: '1.0'
+            openssl_target: visionos64-cross
+            openssl_extra_flags: ''
+            artifact: datachannel-visionos
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Ensure libdatachannel is at requested tag
+        run: |
+          TAG="${LIBDATACHANNEL_TAG}"
+          EXPECTED="${TAG#v}"
+          VERSION_FILE="deps/libdatachannel/include/rtc/version.h"
+          if [ -f "$VERSION_FILE" ] && grep -q "\"${EXPECTED}\"" "$VERSION_FILE"; then
+            echo "deps/libdatachannel already matches ${TAG}"
+          else
+            rm -rf deps/libdatachannel
+            mkdir -p deps
+            git clone --depth 1 --branch "${TAG}" --recurse-submodules --shallow-submodules https://github.com/paullouisageneau/libdatachannel.git deps/libdatachannel
+          fi
+
+      - name: Install ninja
+        run: brew install ninja
+
+      - name: Resolve Apple SDK version
+        id: apple-sdk
+        run: echo "sdk_ver=$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache static OpenSSL for ${{ matrix.platform }} arm64
+        id: cache-openssl-apple
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/openssl-${{ matrix.slug }}-arm64
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ matrix.slug }}-arm64-sdk${{ steps.apple-sdk.outputs.sdk_ver }}-v2-${{ hashFiles('cmake/openssl/*.conf', '.github/workflows/build-runtime.yml') }}
+
+      - name: Build static OpenSSL for ${{ matrix.platform }} arm64
+        if: steps.cache-openssl-apple.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          NCPU=$(sysctl -n hw.ncpu)
+          WORK="${RUNNER_TEMP}/openssl-build-${{ matrix.slug }}"
+          OUT="${RUNNER_TEMP}/openssl-${{ matrix.slug }}-arm64"
+          EXTRA_CONF="${GITHUB_WORKSPACE}/cmake/openssl/20-apple-extra.conf"
+          mkdir -p "$WORK"
+          cd "$WORK"
+
+          curl -fsSL --retry 3 "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" -o openssl.tar.gz
+          echo "${OPENSSL_SHA256}  openssl.tar.gz" | shasum -a 256 -c -
+          tar -xzf openssl.tar.gz
+          cd "openssl-${OPENSSL_VERSION}"
+
+          cp "$EXTRA_CONF" Configurations/20-apple-extra.conf
+
+          export CROSS_TOP="$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-platform-path)/Developer"
+          export CROSS_SDK="$(basename "$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-path)")"
+          export CC="$(xcrun --sdk ${{ matrix.sdk }} -f clang)"
+
+          ./Configure "${{ matrix.openssl_target }}" no-shared no-tests no-apps no-docs ${{ matrix.openssl_extra_flags }} --prefix="$OUT"
+          make -j"$NCPU" build_libs
+          make install_dev
+
+      - name: Configure & build static libdatachannel for ${{ matrix.platform }} arm64
+        run: |
+          OPENSSL_DIR="${RUNNER_TEMP}/openssl-${{ matrix.slug }}-arm64"
+          cmake -S . -B "build-${{ matrix.slug }}" \
+            -G Ninja \
+            -DCMAKE_SYSTEM_NAME="${{ matrix.cmake_system }}" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="${{ matrix.deployment_target }}" \
+            -DCMAKE_OSX_SYSROOT="${{ matrix.sdk }}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DDC_UNITY_BUILD_STATIC=ON \
+            -DDC_UNITY_STATIC_OPENSSL=ON \
+            -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON \
+            -DDC_UNITY_ENABLE_MEDIA="${ENABLE_MEDIA}" \
+            -DOPENSSL_ROOT_DIR="${OPENSSL_DIR}" \
+            -DOPENSSL_INCLUDE_DIR="${OPENSSL_DIR}/include" \
+            -DOPENSSL_CRYPTO_LIBRARY="${OPENSSL_DIR}/lib/libcrypto.a" \
+            -DOPENSSL_SSL_LIBRARY="${OPENSSL_DIR}/lib/libssl.a"
+          cmake --build "build-${{ matrix.slug }}" --target datachannel --parallel
+
+      - name: Merge self-contained libdatachannel.a with hidden internal symbols
+        run: |
+          set -euo pipefail
+          OPENSSL_DIR="${RUNNER_TEMP}/openssl-${{ matrix.slug }}-arm64"
+          BUILD_DIR="build-${{ matrix.slug }}"
+          DIST_DIR="dist-${{ matrix.slug }}"
+          mkdir -p "$DIST_DIR"
+
+          LIB_DC="${BUILD_DIR}/artifacts/libdatachannel.a"
+          LIB_JUICE=$(find "$BUILD_DIR" -type f \( -name 'libjuice.a' -o -name 'libjuice-static.a' \) -print -quit)
+          LIB_SCTP=$(find "$BUILD_DIR" -type f -name 'libusrsctp.a' -print -quit)
+
+          DEP_LIBS=(
+            "$LIB_JUICE"
+            "$LIB_SCTP"
+            "${OPENSSL_DIR}/lib/libssl.a"
+            "${OPENSSL_DIR}/lib/libcrypto.a"
+          )
+
+          test -f "$LIB_DC"
+          test -f "$LIB_JUICE"
+          test -f "$LIB_SCTP"
+          test -f "${OPENSSL_DIR}/lib/libssl.a"
+          test -f "${OPENSSL_DIR}/lib/libcrypto.a"
+
+          if [ "${ENABLE_MEDIA}" = "ON" ]; then
+            LIB_SRTP=$(find "$BUILD_DIR" -type f -name 'libsrtp2.a' -print -quit)
+            test -f "$LIB_SRTP"
+            DEP_LIBS+=("$LIB_SRTP")
+          fi
+
+          echo "Pre-linking single object (hiding all non-rtc* internal symbols):"
+          printf '  %s\n' "$LIB_DC" "${DEP_LIBS[@]}"
+
+          LD_BIN=$(xcrun --sdk "${{ matrix.sdk }}" -f ld)
+          SDK_PATH=$(xcrun --sdk "${{ matrix.sdk }}" --show-sdk-path)
+          SDK_VER=$(xcrun --sdk "${{ matrix.sdk }}" --show-sdk-version)
+          "$LD_BIN" -r -arch arm64 \
+            -syslibroot "$SDK_PATH" \
+            -platform_version "${{ matrix.ld_platform }}" "${{ matrix.deployment_target }}" "$SDK_VER" \
+            -exported_symbol '_rtc*' \
+            -force_load "$LIB_DC" \
+            "${DEP_LIBS[@]}" \
+            -o "${DIST_DIR}/datachannel-merged.o"
+
+          libtool -static -o "${DIST_DIR}/libdatachannel.a" "${DIST_DIR}/datachannel-merged.o"
+          rm -f "${DIST_DIR}/datachannel-merged.o"
+
+          lipo -info "${DIST_DIR}/libdatachannel.a"
+          nm -gU "${DIST_DIR}/libdatachannel.a" | grep ' T _rtcCreatePeerConnection$'
+          if [ "${ENABLE_MEDIA}" = "ON" ]; then
+            nm -gU "${DIST_DIR}/libdatachannel.a" | grep ' T _rtcAddTrackEx$'
+            nm -gU "${DIST_DIR}/libdatachannel.a" | grep ' T _rtcSetOpusPacketizer$'
+          fi
+          if nm -gU "${DIST_DIR}/libdatachannel.a" | awk '$2 ~ /^[TWDBRSC]$/ && $3 !~ /^_rtc/ {print $2, $3; found=1} END {exit !found}'; then
+            echo "ERROR: Unexpected third-party symbol leaked in Apple static libdatachannel.a"
+            exit 1
+          fi
+
+      - name: Upload ${{ matrix.platform }} arm64 static library
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist-${{ matrix.slug }}/libdatachannel.a
+          if-no-files-found: error
+
+  # ===========================================================================
+  # Android (arm64-v8a, armeabi-v7a, x86_64 libdatachannel.so — Phones & XR)
+  # ===========================================================================
+  build-android:
+    name: Android ${{ matrix.abi }} (libdatachannel.so)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            openssl_target: android-arm64
+          - abi: armeabi-v7a
+            openssl_target: android-arm
+          - abi: x86_64
+            openssl_target: android-x86_64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Ensure libdatachannel is at requested tag
+        run: |
+          TAG="${LIBDATACHANNEL_TAG}"
+          EXPECTED="${TAG#v}"
+          VERSION_FILE="deps/libdatachannel/include/rtc/version.h"
+          if [ -f "$VERSION_FILE" ] && grep -q "\"${EXPECTED}\"" "$VERSION_FILE"; then
+            echo "deps/libdatachannel already matches ${TAG}"
+          else
+            rm -rf deps/libdatachannel
+            mkdir -p deps
+            git clone --depth 1 --branch "${TAG}" --recurse-submodules --shallow-submodules https://github.com/paullouisageneau/libdatachannel.git deps/libdatachannel
+          fi
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build perl make
+
+      - name: Resolve Android NDK path
+        id: android-ndk
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-}}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            echo "ERROR: Android NDK not found on runner"
+            exit 1
+          fi
+          echo "Resolved ANDROID_NDK_ROOT=$NDK_DIR"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ndk_ver=$(basename "$NDK_DIR")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache static OpenSSL for Android ${{ matrix.abi }}
+        id: cache-openssl-android
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/openssl-android-${{ matrix.abi }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-android-${{ matrix.abi }}-api${{ env.ANDROID_API_LEVEL }}-ndk${{ steps.android-ndk.outputs.ndk_ver }}-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+
+      - name: Build static OpenSSL for Android ${{ matrix.abi }}
+        if: steps.cache-openssl-android.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          WORK="${RUNNER_TEMP}/openssl-build-android-${{ matrix.abi }}"
+          OUT="${RUNNER_TEMP}/openssl-android-${{ matrix.abi }}"
+          mkdir -p "$WORK"
+          cd "$WORK"
+
+          curl -fsSL --retry 3 "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" -o openssl.tar.gz
+          echo "${OPENSSL_SHA256}  openssl.tar.gz" | sha256sum -c -
+          tar -xzf openssl.tar.gz
+          cd "openssl-${OPENSSL_VERSION}"
+
+          export PATH="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin:${PATH}"
+          ./Configure "${{ matrix.openssl_target }}" \
+            "-D__ANDROID_API__=${ANDROID_API_LEVEL}" \
+            no-shared no-tests no-apps no-docs -fPIC \
+            --prefix="$OUT" --libdir=lib
+          make -j"$(nproc)" build_libs
+          make install_dev
+
+      - name: Configure & build libdatachannel.so for Android ${{ matrix.abi }}
+        run: |
+          OPENSSL_ANDROID="${RUNNER_TEMP}/openssl-android-${{ matrix.abi }}"
+          cmake -S . -B "build-android-${{ matrix.abi }}" \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_ROOT}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="${{ matrix.abi }}" \
+            -DANDROID_PLATFORM="android-${ANDROID_API_LEVEL}" \
+            -DANDROID_STL=c++_static \
+            -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+            -DCMAKE_FIND_ROOT_PATH="${OPENSSL_ANDROID}" \
+            -DOPENSSL_ROOT_DIR="${OPENSSL_ANDROID}" \
+            -DOPENSSL_INCLUDE_DIR="${OPENSSL_ANDROID}/include" \
+            -DOPENSSL_CRYPTO_LIBRARY="${OPENSSL_ANDROID}/lib/libcrypto.a" \
+            -DOPENSSL_SSL_LIBRARY="${OPENSSL_ANDROID}/lib/libssl.a" \
+            -DDC_UNITY_STATIC_OPENSSL=ON \
+            -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON \
+            -DDC_UNITY_ENABLE_MEDIA="${ENABLE_MEDIA}"
+          cmake --build "build-android-${{ matrix.abi }}" --target datachannel --parallel
+
+      - name: Strip and verify Android shared library
+        run: |
+          set -euo pipefail
+          TOOLCHAIN_BIN="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          SO="build-android-${{ matrix.abi }}/artifacts/libdatachannel.so"
+          test -f "$SO"
+          "${TOOLCHAIN_BIN}/llvm-strip" --strip-unneeded "$SO"
+
+          echo "=== NEEDED libraries ==="
+          "${TOOLCHAIN_BIN}/llvm-readelf" -d "$SO" | grep NEEDED
+          if "${TOOLCHAIN_BIN}/llvm-readelf" -d "$SO" | grep -E 'libssl|libcrypto|libc\+\+_shared'; then
+            echo "ERROR: Forbidden dynamic dependency in Android libdatachannel.so"
+            exit 1
+          fi
+
+          if [ "${{ matrix.abi }}" = "arm64-v8a" ] || [ "${{ matrix.abi }}" = "x86_64" ]; then
+            echo "=== 16 KB PT_LOAD alignment check ==="
+            "${TOOLCHAIN_BIN}/llvm-readelf" -l "$SO" | python3 -c "import sys; loads=[l.split() for l in sys.stdin if l.lstrip().startswith('LOAD')]; assert loads, 'No PT_LOAD segments'; bad=[c for c in loads if int(c[-1], 0) < 16384]; assert not bad, f'Unaligned PT_LOAD: {bad}'; print(f'Verified {len(loads)} PT_LOAD segments >= 16 KB aligned')"
+          fi
+
+          echo "=== Exported symbols ==="
+          "${TOOLCHAIN_BIN}/llvm-nm" -D --defined-only "$SO" | grep ' T rtcCreatePeerConnection$'
+          if [ "${ENABLE_MEDIA}" = "ON" ]; then
+            "${TOOLCHAIN_BIN}/llvm-nm" -D --defined-only "$SO" | grep ' T rtcAddTrackEx$'
+            "${TOOLCHAIN_BIN}/llvm-nm" -D --defined-only "$SO" | grep ' T rtcSetOpusPacketizer$'
+          fi
+          if "${TOOLCHAIN_BIN}/llvm-nm" -D --defined-only "$SO" | awk '$2 ~ /^[TWDBR]$/ {print $3}' | grep -Ev '^(rtc|_init|_fini|__bss_start|_edata|_end)'; then
+            echo "ERROR: Unexpected non-rtc* symbol exported in Android libdatachannel.so"
+            exit 1
+          fi
+
+      - name: Upload Android ${{ matrix.abi }} binary
+        uses: actions/upload-artifact@v6
+        with:
+          name: datachannel-android-${{ matrix.abi }}
+          path: build-android-${{ matrix.abi }}/artifacts/libdatachannel.so
+          if-no-files-found: error
+
+  # ===========================================================================
+  # Package Per-Platform Runtime .zip Archives + SHA-256 Checksums + Release
+  # (Contains ONLY .dll/.so/.dylib/.a + MPL-2.0/Third-Party Notices text;
+  #  zero executables for Unity Asset Store Guideline 1.5.a compliance)
+  # ===========================================================================
+  package-runtime:
+    name: Package Runtime Archives & Release
+    needs:
+      - build-windows
+      - build-uwp
+      - build-linux
+      - build-macos-universal
+      - build-apple-static
+      - build-android
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      # Windows Desktop & Editor
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-win-x64
+          path: runtime-staging/Windows/x86_64
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-win-x86
+          path: runtime-staging/Windows/x86
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-win-arm64
+          path: runtime-staging/Windows/arm64
+
+      # UWP / WSA
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-uwp-x64
+          path: runtime-staging/UWP/x86_64
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-uwp-arm64
+          path: runtime-staging/UWP/arm64
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-uwp-x86
+          path: runtime-staging/UWP/x86
+
+      # Linux Desktop, Server & Editor
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-linux-x64
+          path: runtime-staging/Linux/x86_64
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-linux-arm64
+          path: runtime-staging/Linux/arm64
+
+      # macOS Universal 2
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-macos
+          path: runtime-staging/macOS
+
+      # Apple Embedded (iOS, tvOS, visionOS)
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-ios
+          path: runtime-staging/iOS
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-tvos
+          path: runtime-staging/tvOS
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-visionos
+          path: runtime-staging/visionOS
+
+      # Android
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-android-arm64-v8a
+          path: runtime-staging/Android/libs/arm64-v8a
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-android-armeabi-v7a
+          path: runtime-staging/Android/libs/armeabi-v7a
+      - uses: actions/download-artifact@v7
+        with:
+          name: datachannel-android-x86_64
+          path: runtime-staging/Android/libs/x86_64
+
+      - name: Verify zero executables and create per-platform .zip archives + SHA-256
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends zip
+
+          # Asset Store Guideline 1.5.a: guarantee zero executables in any archive
+          if find runtime-staging -type f \( -iname '*.exe' -o -iname '*.apk' -o -iname '*.bat' -o -iname '*.cmd' -o -iname '*.sh' \) | grep -q .; then
+            echo "ERROR: Disallowed executable file found in runtime-staging!"
+            exit 1
+          fi
+
+          mkdir -p runtime-dist
+
+          pack_platform() {
+            local archive_name="$1"
+            local folder_name="$2"
+            local tmpdir="runtime-pack-${archive_name}"
+            rm -rf "$tmpdir"
+            mkdir -p "$tmpdir/DataChannelNotices"
+            cp -R "runtime-staging/${folder_name}" "$tmpdir/"
+            cp LICENSE "$tmpdir/DataChannelNotices/libdatachannel-MPL-2.0.txt"
+            cp "Third-Party Notices.txt" "$tmpdir/DataChannelNotices/libdatachannel-Third-Party-Notices.txt"
+            (cd "$tmpdir" && zip -r -9 "../runtime-dist/${archive_name}" .)
+            rm -rf "$tmpdir"
+          }
+
+          pack_platform "datachannel-runtime-windows.zip"  "Windows"
+          pack_platform "datachannel-runtime-uwp.zip"      "UWP"
+          pack_platform "datachannel-runtime-linux.zip"    "Linux"
+          pack_platform "datachannel-runtime-macos.zip"    "macOS"
+          pack_platform "datachannel-runtime-ios.zip"      "iOS"
+          pack_platform "datachannel-runtime-tvos.zip"     "tvOS"
+          pack_platform "datachannel-runtime-visionos.zip" "visionOS"
+          pack_platform "datachannel-runtime-android.zip"  "Android"
+
+          # Combined archive for air-gapped / enterprise offline installation
+          mkdir -p runtime-staging/DataChannelNotices
+          cp LICENSE runtime-staging/DataChannelNotices/libdatachannel-MPL-2.0.txt
+          cp "Third-Party Notices.txt" runtime-staging/DataChannelNotices/libdatachannel-Third-Party-Notices.txt
+          (cd runtime-staging && zip -r -9 "../runtime-dist/datachannel-runtime-all.zip" .)
+
+          (cd runtime-dist && sha256sum *.zip > checksums.sha256)
+
+          echo "### Runtime Archive SHA-256 Checksums" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          cat runtime-dist/checksums.sha256 >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          cat runtime-dist/checksums.sha256
+
+      - name: Upload runtime release archives artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: libdatachannel-runtime-archives
+          path: runtime-dist/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (on v* tags or explicit publish_release_tag)
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.publish_release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RELEASE_TAG="${GITHUB_REF#refs/tags/}"
+          else
+            RELEASE_TAG="${{ inputs.publish_release_tag }}"
+          fi
+
+          NOTES_FILE="release-notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          Precompiled native \`libdatachannel\` (${LIBDATACHANNEL_TAG}) binaries for Unity across all 15 platform/architecture targets.
+
+          - Licensed under **MPL-2.0** (\`libdatachannel\`, \`libjuice\`, \`plog\`), **BSD 3-Clause** (\`usrsctp\`, \`libsrtp2\`), and **Apache 2.0** (\`OpenSSL 3\`).
+          - Contains **only** compiled shared/static libraries (\`.dll\`, \`.so\`, \`.dylib\`, \`.a\`) plus license/notice text files (zero executables).
+
+          ### SHA-256 Checksums
+          \`\`\`text
+          $(cat runtime-dist/checksums.sha256)
+          \`\`\`
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" runtime-dist/*.zip runtime-dist/checksums.sha256 --clobber
+            gh release edit "$RELEASE_TAG" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$RELEASE_TAG" runtime-dist/*.zip runtime-dist/checksums.sha256 \
+              --title "libdatachannel Unity Runtime ${RELEASE_TAG}" \
+              --notes-file "$NOTES_FILE"
+          fi

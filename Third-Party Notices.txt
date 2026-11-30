@@ -1,0 +1,52 @@
+Third-Party Notices (libdatachannel-unity-runtime)
+==================================================
+
+These precompiled native WebRTC runtime binaries incorporate the following
+open-source software components:
+
+-------------------------------------------------------------------------------
+1. libdatachannel
+-------------------------------------------------------------------------------
+License: Mozilla Public License 2.0 (MPL-2.0)
+Upstream Source: https://github.com/paullouisageneau/libdatachannel
+Patched Source & Build Scripts: https://github.com/Walkerdine/libdatachannel-unity-runtime
+License Text: https://www.mozilla.org/en-US/MPL/2.0/ (see included LICENSE file)
+
+Modifications to MPL-2.0 source files (patches/windows-root-ca.patch and
+patches/peer-stats-c-api.patch) are distributed under the MPL-2.0 in this
+repository in accordance with Section 3.2 of the MPL-2.0.
+
+-------------------------------------------------------------------------------
+2. libjuice
+-------------------------------------------------------------------------------
+License: Mozilla Public License 2.0 (MPL-2.0)
+Source:  https://github.com/paullouisageneau/libjuice
+License Text: https://www.mozilla.org/en-US/MPL/2.0/
+
+-------------------------------------------------------------------------------
+3. plog
+-------------------------------------------------------------------------------
+License: Mozilla Public License 2.0 (MPL-2.0)
+Source:  https://github.com/SergiusTheBest/plog
+License Text: https://www.mozilla.org/en-US/MPL/2.0/
+
+-------------------------------------------------------------------------------
+4. usrsctp
+-------------------------------------------------------------------------------
+License: BSD 3-Clause License
+Source:  https://github.com/sctplab/usrsctp
+License Text: https://github.com/sctplab/usrsctp/blob/master/LICENSE.md
+
+-------------------------------------------------------------------------------
+5. libsrtp2
+-------------------------------------------------------------------------------
+License: BSD 3-Clause License
+Source:  https://github.com/cisco/libsrtp
+License Text: https://github.com/cisco/libsrtp/blob/main/LICENSE
+
+-------------------------------------------------------------------------------
+6. OpenSSL 3
+-------------------------------------------------------------------------------
+License: Apache License 2.0
+Source:  https://www.openssl.org/
+License Text: https://www.apache.org/licenses/LICENSE-2.0

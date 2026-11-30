@@ -1,0 +1,6 @@
+{
+    global:
+        rtc*;
+    local:
+        *;
+};
