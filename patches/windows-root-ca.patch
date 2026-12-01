@@ -2,14 +2,20 @@ diff --git a/src/impl/verifiedtlstransport.cpp b/src/impl/verifiedtlstransport.c
 index b52d859..9c4e72a 100644
 --- a/src/impl/verifiedtlstransport.cpp
 +++ b/src/impl/verifiedtlstransport.cpp
-@@ -9,12 +9,230 @@
+@@ -9,12 +9,237 @@
  #include "verifiedtlstransport.hpp"
  #include "common.hpp"
  
 +#ifdef _WIN32
 +#include <winapifamily.h>
++#ifndef WINAPI_FAMILY_PARTITION
++#define DC_UNITY_IS_WIN_DESKTOP 1
++#elif WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
++#define DC_UNITY_IS_WIN_DESKTOP 1
++#else
++#define DC_UNITY_IS_WIN_DESKTOP 0
 +#endif
-+#if defined(_WIN32) && !USE_GNUTLS && !USE_MBEDTLS && (!defined(WINAPI_FAMILY_PARTITION) || WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP))
++#if !USE_GNUTLS && !USE_MBEDTLS && DC_UNITY_IS_WIN_DESKTOP
 +#define DC_UNITY_WIN32_ROOT_CA 1
 +#include <climits>
 +#include <cstring>
@@ -31,6 +37,7 @@ index b52d859..9c4e72a 100644
 +#endif
 +#ifdef PKCS7_SIGNER_INFO
 +#undef PKCS7_SIGNER_INFO
++#endif
 +#endif
 +#endif
 +
@@ -233,7 +240,7 @@ index b52d859..9c4e72a 100644
  VerifiedTlsTransport::VerifiedTlsTransport(
      variant<shared_ptr<TcpTransport>, shared_ptr<HttpProxyTransport>> lower, string host,
      certificate_ptr certificate, state_callback callback, [[maybe_unused]] optional<string> cacert)
-@@ -60,6 +278,11 @@ VerifiedTlsTransport::VerifiedTlsTransport(
+@@ -60,6 +285,11 @@ VerifiedTlsTransport::VerifiedTlsTransport(
  			}
  		}
  	}
@@ -249,22 +256,27 @@ diff --git a/src/impl/websocket.cpp b/src/impl/websocket.cpp
 index 18c3e04..8b3a5f2 100644
 --- a/src/impl/websocket.cpp
 +++ b/src/impl/websocket.cpp
-@@ -26,6 +26,7 @@
+@@ -26,6 +26,12 @@
  
  #ifdef _WIN32
  #include <winsock2.h>
 +#include <winapifamily.h>
++#ifdef WINAPI_FAMILY_PARTITION
++#if !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
++#define DC_UNITY_WIN_NON_DESKTOP 1
++#endif
++#endif
  #endif
  
  namespace rtc::impl {
-@@ -383,9 +384,11 @@ shared_ptr<TlsTransport> WebSocket::initTlsTransport() {
+@@ -383,9 +389,11 @@ shared_ptr<TlsTransport> WebSocket::initTlsTransport() {
  
  		bool verify = tlsHost.has_value() && !config.disableTlsVerification;
  
 -#ifdef _WIN32
 -		if (std::exchange(verify, false)) {
 -			PLOG_WARNING << "TLS certificate verification with root CA is not supported on Windows";
-+#if defined(_WIN32) && (USE_MBEDTLS || (defined(WINAPI_FAMILY_PARTITION) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)))
++#if defined(_WIN32) && (USE_MBEDTLS || defined(DC_UNITY_WIN_NON_DESKTOP))
 +		if (verify && !config.caCertificatePemFile.has_value()) {
 +			throw std::runtime_error(
 +			    "TLS certificate verification requires caCertificatePemFile on this Windows target "
