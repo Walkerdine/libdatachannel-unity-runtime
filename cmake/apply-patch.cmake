@@ -1,9 +1,9 @@
 # Idempotent patch applier for CMake (used by FetchContent and local builds).
-# Required variables: PATCH_FILE or PATCH_FILES (semicolon-separated list), WORK_DIR (defaults to CMAKE_CURRENT_SOURCE_DIR)
+# Required variables: PATCH_FILE or PATCH_FILES (pipe- or semicolon-separated list), WORK_DIR (defaults to CMAKE_CURRENT_SOURCE_DIR)
 # Optional variables: CHECK_ONLY (ON to require patch already applied without mutating WORK_DIR)
 set(_dc_patches "")
 if(DEFINED PATCH_FILES AND NOT "${PATCH_FILES}" STREQUAL "")
-    set(_dc_patches "${PATCH_FILES}")
+    string(REPLACE "|" ";" _dc_patches "${PATCH_FILES}")
 elseif(DEFINED PATCH_FILE AND NOT "${PATCH_FILE}" STREQUAL "")
     set(_dc_patches "${PATCH_FILE}")
 else()

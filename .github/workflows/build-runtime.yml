@@ -92,15 +92,18 @@ jobs:
       - name: Apply Windows Root CA TLS verification patch
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $patch = (Resolve-Path "patches/windows-root-ca.patch").Path
+          $PSNativeCommandUseErrorActionPreference = $false
           git -C deps/libdatachannel apply --ignore-whitespace --reverse --check $patch 2>$null
-          if ($LASTEXITCODE -eq 0) {
+          $alreadyApplied = ($LASTEXITCODE -eq 0)
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($alreadyApplied) {
             Write-Host "Windows Root CA patch already applied."
           } else {
             git -C deps/libdatachannel apply --ignore-whitespace --check $patch
-            if ($LASTEXITCODE -ne 0) { throw "Failed to verify Windows Root CA patch cleanly against deps/libdatachannel." }
             git -C deps/libdatachannel apply --ignore-whitespace $patch
-            if ($LASTEXITCODE -ne 0) { throw "Failed to apply Windows Root CA patch." }
             Write-Host "Applied Windows Root CA TLS verification patch."
           }
 
@@ -190,8 +193,10 @@ jobs:
 
           $exports = (& dumpbin /exports $dll) -join "`n"
           if ($LASTEXITCODE -ne 0) { throw "dumpbin /exports failed." }
-          if ($exports -notmatch 'rtcCreatePeerConnection') {
-            throw "Expected C API export rtcCreatePeerConnection not found in datachannel.dll"
+          foreach ($sym in @('rtcCreatePeerConnection', 'rtcGetPeerConnectionStats', 'rtcCreateWebSocketEx')) {
+            if ($exports -notmatch $sym) {
+              throw "Expected C API export $sym not found in datachannel.dll"
+            }
           }
           if ($env:ENABLE_MEDIA -eq 'ON') {
             foreach ($sym in @('rtcAddTrackEx', 'rtcSetFrameCallback', 'rtcSetOpusPacketizer', 'rtcSetVP8Depacketizer')) {
@@ -263,18 +268,23 @@ jobs:
       - name: Apply Windows Root CA patch (desktop-guarded for UWP safety)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $patch = (Resolve-Path "patches/windows-root-ca.patch").Path
+          $PSNativeCommandUseErrorActionPreference = $false
           git -C deps/libdatachannel apply --ignore-whitespace --reverse --check $patch 2>$null
-          if ($LASTEXITCODE -ne 0) {
+          $alreadyApplied = ($LASTEXITCODE -eq 0)
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not $alreadyApplied) {
             git -C deps/libdatachannel apply --ignore-whitespace --check $patch
-            if ($LASTEXITCODE -ne 0) { throw "Failed to verify Windows Root CA patch." }
             git -C deps/libdatachannel apply --ignore-whitespace $patch
-            if ($LASTEXITCODE -ne 0) { throw "Failed to apply Windows Root CA patch." }
           }
 
       - name: Resolve Visual Studio generator & dumpbin
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $vsVer = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
@@ -320,6 +330,8 @@ jobs:
       - name: Configure & build UWP datachannel.dll (${{ matrix.arch }})
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $tripletsDir = (Resolve-Path "cmake/triplets").Path
           cmake -S . -B "build-uwp-${{ matrix.arch }}" `
             -G "$env:VS_GENERATOR" `
@@ -360,8 +372,10 @@ jobs:
           }
 
           $exports = (& dumpbin /exports $dll) -join "`n"
-          if ($exports -notmatch 'rtcCreatePeerConnection') {
-            throw "Expected C API export rtcCreatePeerConnection not found in UWP datachannel.dll"
+          foreach ($sym in @('rtcCreatePeerConnection', 'rtcGetPeerConnectionStats', 'rtcCreateWebSocketEx')) {
+            if ($exports -notmatch $sym) {
+              throw "Expected C API export $sym not found in UWP datachannel.dll"
+            }
           }
           if ($env:ENABLE_MEDIA -eq 'ON') {
             foreach ($sym in @('rtcAddTrackEx', 'rtcSetFrameCallback', 'rtcSetOpusPacketizer', 'rtcSetVP8Depacketizer')) {
@@ -514,6 +528,7 @@ jobs:
           fi
 
           "$NM_BIN" -D --defined-only "$SO" | grep ' T rtcCreatePeerConnection$'
+          "$NM_BIN" -D --defined-only "$SO" | grep ' T rtcGetPeerConnectionStats$'
           if [ "${ENABLE_MEDIA}" = "ON" ]; then
             "$NM_BIN" -D --defined-only "$SO" | grep ' T rtcAddTrackEx$'
             "$NM_BIN" -D --defined-only "$SO" | grep ' T rtcSetOpusPacketizer$'
@@ -639,6 +654,7 @@ jobs:
           echo "=== Exported symbols (per slice) ==="
           for ARCH in arm64 x86_64; do
             nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcCreatePeerConnection$'
+            nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcGetPeerConnectionStats$'
             if [ "${ENABLE_MEDIA}" = "ON" ]; then
               nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcAddTrackEx$'
               nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcSetOpusPacketizer$'
@@ -823,6 +839,7 @@ jobs:
 
           lipo -info "${DIST_DIR}/libdatachannel.a"
           nm -gU "${DIST_DIR}/libdatachannel.a" | grep ' T _rtcCreatePeerConnection$'
+          nm -gU "${DIST_DIR}/libdatachannel.a" | grep ' T _rtcGetPeerConnectionStats$'
           if [ "${ENABLE_MEDIA}" = "ON" ]; then
             nm -gU "${DIST_DIR}/libdatachannel.a" | grep ' T _rtcAddTrackEx$'
             nm -gU "${DIST_DIR}/libdatachannel.a" | grep ' T _rtcSetOpusPacketizer$'
@@ -964,6 +981,7 @@ jobs:
 
           echo "=== Exported symbols ==="
           "${TOOLCHAIN_BIN}/llvm-nm" -D --defined-only "$SO" | grep ' T rtcCreatePeerConnection$'
+          "${TOOLCHAIN_BIN}/llvm-nm" -D --defined-only "$SO" | grep ' T rtcGetPeerConnectionStats$'
           if [ "${ENABLE_MEDIA}" = "ON" ]; then
             "${TOOLCHAIN_BIN}/llvm-nm" -D --defined-only "$SO" | grep ' T rtcAddTrackEx$'
             "${TOOLCHAIN_BIN}/llvm-nm" -D --defined-only "$SO" | grep ' T rtcSetOpusPacketizer$'

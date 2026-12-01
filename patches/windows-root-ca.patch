@@ -272,3 +272,28 @@ index 18c3e04..8b3a5f2 100644
  		}
  #endif
  
+diff --git a/include/rtc/rtc.h b/include/rtc/rtc.h
+--- a/include/rtc/rtc.h
++++ b/include/rtc/rtc.h
+@@ -527,6 +527,7 @@ typedef struct {
+ 	int pingIntervalMs;         // in milliseconds, 0 means default, < 0 means disabled
+ 	int maxOutstandingPings;    // 0 means default, < 0 means disabled
+ 	int maxMessageSize;         // <= 0 means default
++	const char *caCertificatePemFile; // NULL for default; PEM file path or inline PEM content
+ } rtcWsConfiguration;
+ 
+ RTC_C_EXPORT int rtcCreateWebSocket(const char *url); // returns ws id
+diff --git a/src/capi.cpp b/src/capi.cpp
+--- a/src/capi.cpp
++++ b/src/capi.cpp
+@@ -1827,6 +1827,9 @@ int rtcCreateWebSocketEx(const char *url, const rtcWsConfiguration *config) {
+ 		if (config->maxMessageSize > 0)
+ 			c.maxMessageSize = size_t(config->maxMessageSize);
+ 
++		if (config->caCertificatePemFile && config->caCertificatePemFile[0] != '\0')
++			c.caCertificatePemFile.emplace(config->caCertificatePemFile);
++
+ 		auto webSocket = std::make_shared<WebSocket>(std::move(c));
+ 		webSocket->open(url);
+ 		return emplaceWebSocket(webSocket);
+

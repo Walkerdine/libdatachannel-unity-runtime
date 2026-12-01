@@ -92,16 +92,16 @@ set(USE_NICE OFF CACHE BOOL "" FORCE)
 set(PREFER_SYSTEM_LIB OFF CACHE BOOL "" FORCE)
 set(CAPI_STDCALL OFF CACHE BOOL "" FORCE)
 
-option(DC_UNITY_PATCH_LOCAL_SUBMODULE "Allow CMake to patch local deps/libdatachannel in-place (required patches: peer-stats-c-api.patch and on Windows windows-root-ca.patch)" OFF)
+option(DC_UNITY_PATCH_LOCAL_SUBMODULE "Allow CMake to patch local deps/libdatachannel in-place (required patches: windows-root-ca.patch and peer-stats-c-api.patch)" OFF)
 
 set(_dc_required_patches "")
-set(_dc_optional_patches "")
-if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/windows-root-ca.patch")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/windows-root-ca.patch")
     list(APPEND _dc_required_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/windows-root-ca.patch")
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/peer-stats-c-api.patch")
-    list(APPEND _dc_optional_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/peer-stats-c-api.patch")
+    list(APPEND _dc_required_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/peer-stats-c-api.patch")
 endif()
+string(JOIN "|" _dc_required_patches_joined ${_dc_required_patches})
 
 if(NOT DC_UNITY_FETCH_LIBDATACHANNEL AND EXISTS "${DC_UNITY_LIBDATACHANNEL_DIR}/CMakeLists.txt")
     message(STATUS "dc-unity: using local libdatachannel at ${DC_UNITY_LIBDATACHANNEL_DIR}")
@@ -113,7 +113,7 @@ if(NOT DC_UNITY_FETCH_LIBDATACHANNEL AND EXISTS "${DC_UNITY_LIBDATACHANNEL_DIR}/
     if(_dc_required_patches)
         execute_process(
             COMMAND "${CMAKE_COMMAND}"
-                "-DPATCH_FILES=${_dc_required_patches}"
+                "-DPATCH_FILES=${_dc_required_patches_joined}"
                 "-DWORK_DIR=${DC_UNITY_LIBDATACHANNEL_DIR}"
                 "-DCHECK_ONLY=${_dc_patch_check_only}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply-patch.cmake"
@@ -121,25 +121,8 @@ if(NOT DC_UNITY_FETCH_LIBDATACHANNEL AND EXISTS "${DC_UNITY_LIBDATACHANNEL_DIR}/
         )
         if(NOT dc_patch_res EQUAL 0)
             message(FATAL_ERROR
-                "dc-unity: windows-root-ca.patch is required for Windows TLS root CA verification. "
-                "Apply patches/windows-root-ca.patch to ${DC_UNITY_LIBDATACHANNEL_DIR}, pass "
-                "-DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON, or pass -DDC_UNITY_FETCH_LIBDATACHANNEL=ON.")
-        endif()
-    endif()
-
-    if(_dc_optional_patches)
-        execute_process(
-            COMMAND "${CMAKE_COMMAND}"
-                "-DPATCH_FILES=${_dc_optional_patches}"
-                "-DWORK_DIR=${DC_UNITY_LIBDATACHANNEL_DIR}"
-                "-DCHECK_ONLY=${_dc_patch_check_only}"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply-patch.cmake"
-            RESULT_VARIABLE dc_opt_patch_res
-        )
-        if(NOT dc_opt_patch_res EQUAL 0)
-            message(WARNING
-                "dc-unity: peer-stats-c-api.patch is not applied to ${DC_UNITY_LIBDATACHANNEL_DIR}; "
-                "native rtcGetPeerConnectionStats will be omitted. Pass -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON to enable it.")
+                "dc-unity: required patches (windows-root-ca.patch, peer-stats-c-api.patch) are not applied to ${DC_UNITY_LIBDATACHANNEL_DIR}. "
+                "Apply them manually, pass -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON, or pass -DDC_UNITY_FETCH_LIBDATACHANNEL=ON.")
         endif()
     endif()
 
@@ -147,12 +130,11 @@ if(NOT DC_UNITY_FETCH_LIBDATACHANNEL AND EXISTS "${DC_UNITY_LIBDATACHANNEL_DIR}/
 else()
     include(FetchContent)
     message(STATUS "dc-unity: fetching libdatachannel ${DC_UNITY_LIBDATACHANNEL_TAG}")
-    set(_dc_all_fetch_patches ${_dc_required_patches} ${_dc_optional_patches})
     set(DC_UNITY_FETCH_PATCH_ARGS "")
-    if(_dc_all_fetch_patches)
+    if(_dc_required_patches)
         set(DC_UNITY_FETCH_PATCH_ARGS
             PATCH_COMMAND "${CMAKE_COMMAND}"
-                "-DPATCH_FILES=${_dc_all_fetch_patches}"
+                "-DPATCH_FILES=${_dc_required_patches_joined}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply-patch.cmake")
     endif()
     FetchContent_Declare(
