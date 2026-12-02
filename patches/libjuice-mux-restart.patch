@@ -1,0 +1,198 @@
+diff --git a/src/conn_mux.c b/src/conn_mux.c
+index b776f51..7813ac1 100644
+--- a/src/conn_mux.c
++++ b/src/conn_mux.c
+@@ -43,6 +43,7 @@ typedef struct registry_impl {
+ 	map_entry_t *map;
+ 	int map_size;
+ 	int map_count;
++	uint64_t next_agent_id;
+ 	juice_cb_mux_incoming_t cb_mux_incoming;
+ 	void *mux_incoming_user_ptr;
+ } registry_impl_t;
+@@ -50,6 +51,7 @@ typedef struct registry_impl {
+ typedef struct conn_impl {
+ 	conn_registry_t *registry;
+ 	timestamp_t next_timestamp;
++	uint64_t id;
+ 	bool finished;
+ } conn_impl_t;
+ 
+@@ -121,6 +123,11 @@ static bool is_ready(const juice_agent_t *agent) {
+ 	return true;
+ }
+ 
++static bool agent_is_connected(const juice_agent_t *agent) {
++	return is_ready(agent) &&
++	       (agent->state == JUICE_STATE_CONNECTED || agent->state == JUICE_STATE_COMPLETED);
++}
++
+ static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *record,
+                                    bool allow_deleted);
+ static int insert_map_entry(registry_impl_t *impl, const addr_record_t *record,
+@@ -135,7 +142,8 @@ static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *r
+ 	while (true) {
+ 		map_entry_t *entry = impl->map + pos;
+ 		if (entry->type == MAP_ENTRY_TYPE_EMPTY ||
+-		    addr_record_is_equal(&entry->record, record, true)) // compare ports
++		    (entry->type == MAP_ENTRY_TYPE_FULL &&
++		     addr_record_is_equal(&entry->record, record, true))) // compare ports
+ 			break;
+ 
+ 		if (entry->type == MAP_ENTRY_TYPE_DELETED && allow_deleted)
+@@ -151,9 +159,14 @@ static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *r
+ static int insert_map_entry(registry_impl_t *impl, const addr_record_t *record,
+                             juice_agent_t *agent) {
+ 
+-	map_entry_t *entry = find_map_entry(impl, record, true); // allow deleted
++	// Always locate any existing FULL entry first so an earlier DELETED tombstone
++	// in the linear-probe chain cannot cause a duplicate entry for the same address.
++	map_entry_t *entry = find_map_entry(impl, record, false);
++	if (!entry || entry->type != MAP_ENTRY_TYPE_FULL)
++		entry = find_map_entry(impl, record, true); // allow deleted
+ 	if (!entry || (entry->type != MAP_ENTRY_TYPE_FULL && impl->map_count * 2 >= impl->map_size)) {
+-		grow_map(impl, impl->map_size * 2);
++		if (grow_map(impl, impl->map_size * 2) < 0)
++			return -1;
+ 		return insert_map_entry(impl, record, agent);
+ 	}
+ 
+@@ -332,16 +345,32 @@ int conn_mux_prepare(conn_registry_t *registry, struct pollfd *pfd, timestamp_t
+ 	return count;
+ }
+ 
++static void promote_map_entry(registry_impl_t *impl, const addr_record_t *record,
++                              juice_agent_t *agent) {
++	addr_record_t mapped = *record;
++	addr_unmap_inet6_v4mapped((struct sockaddr *)&mapped.addr, &mapped.len);
++	map_entry_t *existing = find_map_entry(impl, &mapped, false);
++	if (existing && existing->type == MAP_ENTRY_TYPE_FULL && existing->agent &&
++	    existing->agent != agent && agent_is_connected(existing->agent)) {
++		conn_impl_t *existing_conn = existing->agent->conn_impl;
++		conn_impl_t *agent_conn = agent->conn_impl;
++		if (existing_conn && agent_conn && existing_conn->id > agent_conn->id)
++			return;
++	}
++	insert_map_entry(impl, &mapped, agent);
++}
++
+ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t len,
+                                    const addr_record_t *src) {
+ 	JLOG_VERBOSE("Looking up agent from address");
+ 
+ 	registry_impl_t *registry_impl = registry->impl;
+ 	map_entry_t *entry = find_map_entry(registry_impl, src, false);
+-	juice_agent_t *agent = entry && entry->type == MAP_ENTRY_TYPE_FULL ? entry->agent : NULL;
+-	if (agent) {
++	juice_agent_t *mapped_agent =
++	    entry && entry->type == MAP_ENTRY_TYPE_FULL ? entry->agent : NULL;
++	if (mapped_agent && !is_stun_datagram(buf, len)) {
+ 		JLOG_DEBUG("Found agent from address");
+-		return agent;
++		return mapped_agent;
+ 	}
+ 
+ 	if (!is_stun_datagram(buf, len)) {
+@@ -369,12 +398,18 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t
+ 		}
+ 		*separator = '\0';
+ 		const char *local_ufrag = username;
++		if (mapped_agent && is_ready(mapped_agent) &&
++		    strcmp(local_ufrag, mapped_agent->local.ice_ufrag) == 0) {
++			JLOG_DEBUG("Found mapped agent from ICE ufrag");
++			return mapped_agent;
++		}
+ 		for (int i = 0; i < registry->agents_size; ++i) {
+-			agent = registry->agents[i];
++			juice_agent_t *agent = registry->agents[i];
+ 			if (is_ready(agent)) {
+ 				if (strcmp(local_ufrag, agent->local.ice_ufrag) == 0) {
+ 					JLOG_DEBUG("Found agent from ICE ufrag");
+-					insert_map_entry(registry_impl, src, agent);
++					if (!agent_is_connected(mapped_agent))
++						insert_map_entry(registry_impl, src, agent);
+ 					return agent;
+ 				}
+ 			}
+@@ -402,20 +437,32 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t
+ 			return NULL;
+ 		}
+ 	} else {
++		if (STUN_IS_RESPONSE(msg.msg_class)) {
++			if (mapped_agent && is_ready(mapped_agent) &&
++			    agent_find_entry_from_transaction_id(mapped_agent, msg.transaction_id)) {
++				JLOG_DEBUG("Found mapped agent from transaction ID");
++				return mapped_agent;
++			}
++			for (int i = 0; i < registry->agents_size; ++i) {
++				juice_agent_t *agent = registry->agents[i];
++				if (is_ready(agent)) {
++					if (agent_find_entry_from_transaction_id(agent, msg.transaction_id)) {
++						JLOG_DEBUG("Found agent from transaction ID");
++						return agent;
++					}
++				}
++			}
++		}
++
++		if (mapped_agent) {
++			JLOG_DEBUG("Found agent from address");
++			return mapped_agent;
++		}
++
+ 		if (!STUN_IS_RESPONSE(msg.msg_class)) {
+ 			JLOG_INFO("Got unexpected STUN message from unknown source address");
+ 			return NULL;
+ 		}
+-
+-		for (int i = 0; i < registry->agents_size; ++i) {
+-			agent = registry->agents[i];
+-			if (is_ready(agent)) {
+-				if (agent_find_entry_from_transaction_id(agent, msg.transaction_id)) {
+-					JLOG_DEBUG("Found agent from transaction ID");
+-					return agent;
+-				}
+-			}
+-		}
+ 	}
+ 
+ 	return NULL;
+@@ -470,16 +517,28 @@ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
+ 		}
+ 	}
+ 
++	registry_impl_t *registry_impl = registry->impl;
+ 	for (int i = 0; i < registry->agents_size; ++i) {
+ 		juice_agent_t *agent = registry->agents[i];
+ 		if (is_ready(agent)) {
+ 			conn_impl_t *conn_impl = agent->conn_impl;
+ 			if (conn_impl->next_timestamp <= current_timestamp()) {
++				juice_state_t prev_state = agent->state;
++				agent_stun_entry_t *prev_selected = atomic_load(&agent->selected_entry);
+ 				if (agent_conn_update(agent, &conn_impl->next_timestamp) != 0) {
+ 					JLOG_WARN("Agent update failed");
+ 					conn_impl->finished = true;
+ 					continue;
+ 				}
++				agent_stun_entry_t *selected = atomic_load(&agent->selected_entry);
++				if (is_ready(agent) && selected && !selected->relay_entry &&
++				    (agent->state == JUICE_STATE_CONNECTED ||
++				     agent->state == JUICE_STATE_COMPLETED) &&
++				    (selected != prev_selected ||
++				     (prev_state != JUICE_STATE_CONNECTED &&
++				      prev_state != JUICE_STATE_COMPLETED))) {
++					promote_map_entry(registry_impl, &selected->record, agent);
++				}
+ 			}
+ 		}
+ 	}
+@@ -558,7 +617,9 @@ int conn_mux_init(juice_agent_t *agent, conn_registry_t *registry, udp_socket_co
+ 		return -1;
+ 	}
+ 
++	registry_impl_t *registry_impl = registry->impl;
+ 	conn_impl->registry = registry;
++	conn_impl->id = ++registry_impl->next_agent_id;
+ 	agent->conn_impl = conn_impl;
+ 	return 0;
+ }

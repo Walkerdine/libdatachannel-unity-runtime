@@ -1,0 +1,1282 @@
+diff --git a/src/description.cpp b/src/description.cpp
+index 524c134..5649408 100644
+--- a/src/description.cpp
++++ b/src/description.cpp
+@@ -106,6 +106,8 @@ Description::Description(const string &sdp, Type type, Role role)
+ 
+ 	int index = -1;
+ 	shared_ptr<Entry> current;
++	std::unordered_map<const Entry *, string> entryIceUfrags;
++	std::unordered_map<const Entry *, string> entryIcePwds;
+ 	std::istringstream ss(sdp);
+ 	while (ss) {
+ 		string line;
+@@ -173,14 +175,22 @@ Description::Description(const string &sdp, Type type, Role role)
+ 				// RFC 8839: The "ice-pwd" and "ice-ufrag" attributes can appear at either the
+ 				// session-level or media-level. When present in both, the value in the media-level
+ 				// takes precedence.
+-				if (!mIceUfrag || index == 0) // media-level for first media overrides session-level
+-					mIceUfrag = value;
++				if (!value.empty()) {
++					if (current)
++						entryIceUfrags[current.get()] = string(value);
++					else
++						mIceUfrag = string(value);
++				}
+ 			} else if (key == "ice-pwd") {
+ 				// RFC 8839: The "ice-pwd" and "ice-ufrag" attributes can appear at either the
+ 				// session-level or media-level. When present in both, the value in the media-level
+ 				// takes precedence.
+-				if (!mIcePwd || index == 0) // media-level for first media overrides session-level
+-					mIcePwd = value;
++				if (!value.empty()) {
++					if (current)
++						entryIcePwds[current.get()] = string(value);
++					else
++						mIcePwd = string(value);
++				}
+ 			} else if (key == "ice-options") {
+ 				// RFC 8839: The "ice-options" attribute is a session-level and media-level
+ 				// attribute.
+@@ -203,6 +213,34 @@ Description::Description(const string &sdp, Type type, Role role)
+ 		}
+ 	}
+ 
++	// Resolve media-level ice-ufrag / ice-pwd after parsing all m= lines (including a=bundle-only),
++	// preferring the first active (bundled) media section over session-level or removed m= lines.
++	optional<string> activeUfrag, fallbackUfrag;
++	optional<string> activePwd, fallbackPwd;
++	for (const auto &entry : mEntries) {
++		if (auto it = entryIceUfrags.find(entry.get()); it != entryIceUfrags.end()) {
++			if (!fallbackUfrag)
++				fallbackUfrag = it->second;
++			if (!entry->isRemoved() && !activeUfrag)
++				activeUfrag = it->second;
++		}
++		if (auto it = entryIcePwds.find(entry.get()); it != entryIcePwds.end()) {
++			if (!fallbackPwd)
++				fallbackPwd = it->second;
++			if (!entry->isRemoved() && !activePwd)
++				activePwd = it->second;
++		}
++	}
++	if (activeUfrag)
++		mIceUfrag = std::move(activeUfrag);
++	else if (!mIceUfrag && fallbackUfrag)
++		mIceUfrag = std::move(fallbackUfrag);
++
++	if (activePwd)
++		mIcePwd = std::move(activePwd);
++	else if (!mIcePwd && fallbackPwd)
++		mIcePwd = std::move(fallbackPwd);
++
+ 	if (mUsername.empty())
+ 		mUsername = "rtc";
+ 
+@@ -231,11 +269,51 @@ string Description::bundleMid() const {
+ 	return "0";
+ }
+ 
+-optional<string> Description::iceUfrag() const { return mIceUfrag; }
++optional<string> Description::iceUfrag() const {
++	if (mIceUfrag)
++		return mIceUfrag;
++
++	auto findInEntry = [](const Entry &entry) -> optional<string> {
++		for (const auto &attr : entry.attributes()) {
++			auto [key, value] = parse_pair(attr);
++			if (key == "ice-ufrag" && !value.empty())
++				return string(value);
++		}
++		return nullopt;
++	};
++	for (const auto &entry : mEntries)
++		if (!entry->isRemoved())
++			if (auto val = findInEntry(*entry))
++				return val;
++	for (const auto &entry : mEntries)
++		if (auto val = findInEntry(*entry))
++			return val;
++	return nullopt;
++}
+ 
+ std::vector<string> Description::iceOptions() const { return mIceOptions; }
+ 
+-optional<string> Description::icePwd() const { return mIcePwd; }
++optional<string> Description::icePwd() const {
++	if (mIcePwd)
++		return mIcePwd;
++
++	auto findInEntry = [](const Entry &entry) -> optional<string> {
++		for (const auto &attr : entry.attributes()) {
++			auto [key, value] = parse_pair(attr);
++			if (key == "ice-pwd" && !value.empty())
++				return string(value);
++		}
++		return nullopt;
++	};
++	for (const auto &entry : mEntries)
++		if (!entry->isRemoved())
++			if (auto val = findInEntry(*entry))
++				return val;
++	for (const auto &entry : mEntries)
++		if (auto val = findInEntry(*entry))
++			return val;
++	return nullopt;
++}
+ 
+ optional<CertificateFingerprint> Description::fingerprint() const { return mFingerprint; }
+ 
+@@ -374,10 +452,10 @@ string Description::generateSdp(string_view eol) const {
+ 		// RFC 8829: Attributes that SDP permits to be at either the session level or the media level
+ 		// SHOULD generally be at the media level even if they are identical.
+ 		sdp << "a=setup:" << mRole << eol;
+-		if (mIceUfrag)
+-			sdp << "a=ice-ufrag:" << *mIceUfrag << eol;
+-		if (mIcePwd)
+-			sdp << "a=ice-pwd:" << *mIcePwd << eol;
++		if (auto ufrag = iceUfrag())
++			sdp << "a=ice-ufrag:" << *ufrag << eol;
++		if (auto pwd = icePwd())
++			sdp << "a=ice-pwd:" << *pwd << eol;
+ 
+ 		if (!entry->isRemoved() && std::exchange(first, false)) {
+ 			// Candidates
+@@ -424,10 +502,10 @@ string Description::generateApplicationSdp(string_view eol) const {
+ 
+ 	// Media-level attributes
+ 	sdp << "a=setup:" << mRole << eol;
+-	if (mIceUfrag)
+-		sdp << "a=ice-ufrag:" << *mIceUfrag << eol;
+-	if (mIcePwd)
+-		sdp << "a=ice-pwd:" << *mIcePwd << eol;
++	if (auto ufrag = iceUfrag())
++		sdp << "a=ice-ufrag:" << *ufrag << eol;
++	if (auto pwd = icePwd())
++		sdp << "a=ice-pwd:" << *pwd << eol;
+ 	if (mFingerprint)
+ 		sdp << "a=fingerprint:"
+ 		    << CertificateFingerprint::AlgorithmIdentifier(mFingerprint->algorithm) << " "
+diff --git a/src/impl/icetransport.cpp b/src/impl/icetransport.cpp
+index 57bc3e4..e61185e 100644
+--- a/src/impl/icetransport.cpp
++++ b/src/impl/icetransport.cpp
+@@ -8,7 +8,9 @@
+ 
+ #include "icetransport.hpp"
+ #include "configuration.hpp"
++#include "init.hpp"
+ #include "internals.hpp"
++#include "processor.hpp"
+ #include "transport.hpp"
+ #include "utils.hpp"
+ 
+@@ -54,10 +56,12 @@ IceTransport::IceTransport(const Configuration &config, candidate_callback candi
+       mMid("0"), mGatheringState(GatheringState::New),
+       mCandidateCallback(std::move(candidateCallback)),
+       mGatheringStateChangeCallback(std::move(gatheringStateChangeCallback)),
+-      mAgent(nullptr, nullptr) {
++      mCtrl(std::make_shared<DispatchControl>()) {
+ 
+ 	PLOG_DEBUG << "Initializing ICE transport (libjuice)";
+ 
++	mCtrl->owner = this;
++
+ 	juice_log_level_t level;
+ 	auto logger = plog::get();
+ 	switch (logger ? logger->getMaxSeverity() : plog::none) {
+@@ -84,18 +88,11 @@ IceTransport::IceTransport(const Configuration &config, candidate_callback candi
+ 	juice_set_log_handler(IceTransport::LogCallback);
+ 	juice_set_log_level(level);
+ 
+-	juice_config_t jconfig = {};
+-	jconfig.cb_state_changed = IceTransport::StateChangeCallback;
+-	jconfig.cb_candidate = IceTransport::CandidateCallback;
+-	jconfig.cb_gathering_done = IceTransport::GatheringDoneCallback;
+-	jconfig.cb_recv = IceTransport::RecvCallback;
+-	jconfig.user_ptr = this;
+-
+ 	if (config.enableIceUdpMux) {
+ 		PLOG_DEBUG << "Enabling ICE UDP mux";
+-		jconfig.concurrency_mode = JUICE_CONCURRENCY_MODE_MUX;
++		mConcurrencyMode = JUICE_CONCURRENCY_MODE_MUX;
+ 	} else {
+-		jconfig.concurrency_mode = JUICE_CONCURRENCY_MODE_POLL;
++		mConcurrencyMode = JUICE_CONCURRENCY_MODE_POLL;
+ 	}
+ 
+ 	// Randomize servers order
+@@ -108,32 +105,30 @@ IceTransport::IceTransport(const Configuration &config, candidate_callback candi
+ 			if (server.port == 0)
+ 				server.port = 3478; // STUN UDP port
+ 			PLOG_INFO << "Using STUN server \"" << server.hostname << ":" << server.port << "\"";
+-			jconfig.stun_server_host = server.hostname.c_str();
+-			jconfig.stun_server_port = server.port;
++			mStunServer = server;
+ 			break;
+ 		}
+ 	}
+ 
+ 	// Bind address
+ 	if (config.bindAddress) {
+-		jconfig.bind_address = config.bindAddress->c_str();
++		mBindAddress = config.bindAddress;
+ 	}
+ 
+ 	// Port range
+ 	if (config.portRangeBegin > 1024 ||
+ 	    (config.portRangeEnd != 0 && config.portRangeEnd != 65535)) {
+-		jconfig.local_port_range_begin = config.portRangeBegin;
+-		jconfig.local_port_range_end = config.portRangeEnd;
++		mPortRangeBegin = config.portRangeBegin;
++		mPortRangeEnd = config.portRangeEnd;
+ 	}
+ 
+-	// Create agent
+-	mAgent = decltype(mAgent)(juice_create(&jconfig), juice_destroy);
+-	if (!mAgent)
+-		throw std::runtime_error("Failed to create the ICE agent");
+-
+ 	// ICE-TCP
+-	juice_set_ice_tcp_mode(mAgent.get(), config.enableIceTcp ? JUICE_ICE_TCP_MODE_ACTIVE
+-	                                                         : JUICE_ICE_TCP_MODE_NONE);
++	mEnableIceTcp = config.enableIceTcp;
++
++	// Create initial agent
++	mAgent = createAgent(0);
++	mGenerationCounter = 0;
++	mTargetGeneration = 0;
+ 
+ 	// Add TURN servers
+ 	for (const auto &server : servers)
+@@ -141,8 +136,149 @@ IceTransport::IceTransport(const Configuration &config, candidate_callback candi
+ 			addIceServer(server);
+ }
+ 
++shared_ptr<IceTransport::AgentHandle> IceTransport::createAgent(uint64_t generation) {
++	optional<IceServer> stunServer;
++	std::vector<IceServer> turnServers;
++	{
++		std::lock_guard lock(mConfigMutex);
++		stunServer = mStunServer;
++		turnServers = mTurnServers;
++	}
++
++	auto handle = std::make_shared<AgentHandle>();
++	handle->ctrl = mCtrl;
++	handle->generation = generation;
++
++	juice_config_t jconfig = {};
++	jconfig.cb_state_changed = IceTransport::StateChangeCallback;
++	jconfig.cb_candidate = IceTransport::CandidateCallback;
++	jconfig.cb_gathering_done = IceTransport::GatheringDoneCallback;
++	jconfig.cb_recv = IceTransport::RecvCallback;
++	jconfig.user_ptr = handle.get();
++	jconfig.concurrency_mode = mConcurrencyMode;
++
++	if (stunServer) {
++		jconfig.stun_server_host = stunServer->hostname.c_str();
++		jconfig.stun_server_port = stunServer->port;
++	}
++
++	if (mBindAddress) {
++		jconfig.bind_address = mBindAddress->c_str();
++	}
++
++	if (mPortRangeBegin != 0 || mPortRangeEnd != 0) {
++		jconfig.local_port_range_begin = mPortRangeBegin;
++		jconfig.local_port_range_end = mPortRangeEnd;
++	}
++
++	handle->agent.reset(juice_create(&jconfig));
++	if (!handle->agent)
++		throw std::runtime_error("Failed to create the ICE agent");
++
++	juice_set_ice_tcp_mode(handle->agent.get(),
++	                       mEnableIceTcp ? JUICE_ICE_TCP_MODE_ACTIVE : JUICE_ICE_TCP_MODE_NONE);
++
++	for (const auto &server : turnServers) {
++		if (handle->turnServersAdded.load(std::memory_order_relaxed) >= MAX_TURN_SERVERS_COUNT)
++			break;
++
++		juice_turn_server_t turn_server = {};
++		turn_server.host = server.hostname.c_str();
++		turn_server.username = server.username.c_str();
++		turn_server.password = server.password.c_str();
++		turn_server.port = server.port;
++
++		if (juice_add_turn_server(handle->agent.get(), &turn_server) != 0)
++			throw std::runtime_error("Failed to add TURN server");
++
++		handle->turnServersAdded.fetch_add(1, std::memory_order_relaxed);
++	}
++
++	return handle;
++}
++
++void IceTransport::retireAgentAsync(shared_ptr<AgentHandle> handle) {
++	if (!handle)
++		return;
++
++	handle->acceptMedia.store(false, std::memory_order_release);
++	TearDownProcessor::Instance().enqueue(
++	    [h = std::move(handle), token = Init::Instance().token()]() mutable {
++		    h.reset();
++		    token.reset();
++	    });
++}
++
++void IceTransport::beginRestart(optional<string> uFrag, optional<string> pwd) {
++	uint64_t nextGen;
++	{
++		std::lock_guard lock(mAgentMutex);
++		nextGen = ++mGenerationCounter;
++	}
++
++	auto pending = createAgent(nextGen);
++	if (uFrag && pwd) {
++		if (juice_set_local_ice_attributes(pending->agent.get(), uFrag->c_str(), pwd->c_str()) < 0)
++			throw std::invalid_argument("Invalid ICE attributes");
++	}
++
++	shared_ptr<AgentHandle> prevPending;
++	{
++		std::lock_guard lock(mAgentMutex);
++		prevPending = std::move(mPendingAgent);
++		mPendingAgent = std::move(pending);
++		mTargetGeneration = nextGen;
++	}
++
++	if (prevPending)
++		retireAgentAsync(std::move(prevPending));
++
++	changeGatheringState(GatheringState::New);
++}
++
++void IceTransport::rollbackPendingRestart() {
++	shared_ptr<AgentHandle> discarded;
++	GatheringState restoredGatheringState = GatheringState::New;
++	optional<juice_state_t> restoredIceState;
++	{
++		std::lock_guard lock(mAgentMutex);
++		if (!mPendingAgent)
++			return;
++		discarded = std::move(mPendingAgent);
++		if (mAgent) {
++			mTargetGeneration = mAgent->generation;
++			restoredGatheringState = mAgent->gatheringState.load(std::memory_order_acquire);
++			restoredIceState = mAgent->lastState.load(std::memory_order_acquire);
++		}
++	}
++
++	retireAgentAsync(std::move(discarded));
++	changeGatheringState(restoredGatheringState);
++	if (restoredIceState)
++		processStateChange(static_cast<unsigned int>(*restoredIceState));
++}
++
++bool IceTransport::isGatheringStarted() const {
++	std::lock_guard lock(mAgentMutex);
++	return (mAgent && mAgent->gatheringStarted.load(std::memory_order_acquire)) ||
++	       (mPendingAgent && mPendingAgent->gatheringStarted.load(std::memory_order_acquire));
++}
++
++bool IceTransport::hasPendingRestart() const {
++	std::lock_guard lock(mAgentMutex);
++	return mPendingAgent != nullptr;
++}
++
+ void IceTransport::setIceAttributes(string uFrag, string pwd) {
+-	if (juice_set_local_ice_attributes(mAgent.get(), uFrag.c_str(), pwd.c_str()) < 0) {
++	shared_ptr<AgentHandle> target;
++	{
++		std::lock_guard lock(mAgentMutex);
++		target = mPendingAgent ? mPendingAgent : mAgent;
++	}
++	if (!target || !target->agent)
++		throw std::logic_error("ICE agent not available");
++
++	if (juice_set_local_ice_attributes(target->agent.get(), uFrag.c_str(), pwd.c_str()) < 0) {
+ 		throw std::invalid_argument("Invalid ICE attributes");
+ 	}
+ }
+@@ -161,12 +297,31 @@ void IceTransport::addIceServer(IceServer server) {
+ 		return;
+ 	}
+ 
+-	if (mTurnServersAdded >= MAX_TURN_SERVERS_COUNT)
+-		return;
+-
+ 	if (server.port == 0)
+ 		server.port = 3478; // TURN UDP port
+ 
++	{
++		std::lock_guard lock(mConfigMutex);
++		for (const auto &existing : mTurnServers) {
++			if (existing.hostname == server.hostname && existing.port == server.port &&
++			    existing.username == server.username && existing.password == server.password) {
++				return;
++			}
++		}
++		if (mTurnServers.size() < static_cast<size_t>(MAX_TURN_SERVERS_COUNT))
++			mTurnServers.push_back(server);
++	}
++
++	shared_ptr<AgentHandle> target;
++	{
++		std::lock_guard lock(mAgentMutex);
++		target = mPendingAgent ? mPendingAgent : mAgent;
++	}
++	if (!target || !target->agent ||
++	    target->turnServersAdded.load(std::memory_order_acquire) >= MAX_TURN_SERVERS_COUNT ||
++	    target->gatheringStarted.load(std::memory_order_acquire))
++		return;
++
+ 	PLOG_INFO << "Using TURN server \"" << server.hostname << ":" << server.port << "\"";
+ 	juice_turn_server_t turn_server = {};
+ 	turn_server.host = server.hostname.c_str();
+@@ -174,22 +329,47 @@ void IceTransport::addIceServer(IceServer server) {
+ 	turn_server.password = server.password.c_str();
+ 	turn_server.port = server.port;
+ 
+-	if (juice_add_turn_server(mAgent.get(), &turn_server) != 0)
++	if (juice_add_turn_server(target->agent.get(), &turn_server) != 0)
+ 		throw std::runtime_error("Failed to add TURN server");
+ 
+-	++mTurnServersAdded;
++	target->turnServersAdded.fetch_add(1, std::memory_order_acq_rel);
+ }
+ 
+ IceTransport::~IceTransport() {
+ 	PLOG_DEBUG << "Destroying ICE transport";
+-	mAgent.reset();
++	{
++		std::unique_lock lock(mCtrl->rwMutex);
++		mCtrl->owner = nullptr;
++	}
++
++	shared_ptr<AgentHandle> pending;
++	shared_ptr<AgentHandle> active;
++	{
++		std::lock_guard lock(mAgentMutex);
++		pending = std::move(mPendingAgent);
++		active = std::move(mAgent);
++	}
++	pending.reset();
++	active.reset();
+ }
+ 
+ Description::Role IceTransport::role() const { return mRole; }
+ 
++IceTransport::GatheringState IceTransport::gatheringState() const {
++	return mGatheringState.load();
++}
++
+ Description IceTransport::getLocalDescription(Description::Type type) const {
++	shared_ptr<AgentHandle> target;
++	{
++		std::lock_guard lock(mAgentMutex);
++		target = mPendingAgent ? mPendingAgent : mAgent;
++	}
++	if (!target || !target->agent)
++		throw std::runtime_error("ICE agent not available");
++
+ 	char sdp[JUICE_MAX_SDP_STRING_LEN];
+-	if (juice_get_local_description(mAgent.get(), sdp, JUICE_MAX_SDP_STRING_LEN) < 0)
++	if (juice_get_local_description(target->agent.get(), sdp, JUICE_MAX_SDP_STRING_LEN) < 0)
+ 		throw std::runtime_error("Failed to generate local SDP");
+ 
+ 	// RFC 5763: The endpoint that is the offerer MUST use the setup attribute value of
+@@ -220,10 +400,20 @@ void IceTransport::setRemoteDescription(const Description &description) {
+ 	if (mRole == description.role())
+ 		throw std::invalid_argument("Incompatible roles with remote description");
+ 
+-	mMid = description.bundleMid();
+-	if (juice_set_remote_description(mAgent.get(),
++	shared_ptr<AgentHandle> target;
++	{
++		std::lock_guard lock(mAgentMutex);
++		mMid = description.bundleMid();
++		target = mPendingAgent ? mPendingAgent : mAgent;
++	}
++	if (!target || !target->agent)
++		throw std::runtime_error("ICE agent not available");
++
++	if (juice_set_remote_description(target->agent.get(),
+ 	                                 description.generateApplicationSdp("\r\n").c_str()) < 0)
+ 		throw std::invalid_argument("Invalid ICE settings from remote SDP");
++
++	target->remoteDescriptionSet.store(true, std::memory_order_release);
+ }
+ 
+ bool IceTransport::addRemoteCandidate(const Candidate &candidate) {
+@@ -231,52 +421,119 @@ bool IceTransport::addRemoteCandidate(const Candidate &candidate) {
+ 	if (!candidate.isResolved())
+ 		return false;
+ 
+-	return juice_add_remote_candidate(mAgent.get(), string(candidate).c_str()) >= 0;
++	shared_ptr<AgentHandle> target;
++	{
++		std::lock_guard lock(mAgentMutex);
++		if (mPendingAgent && mPendingAgent->remoteDescriptionSet.load(std::memory_order_acquire))
++			target = mPendingAgent;
++		else
++			target = mAgent;
++	}
++	if (!target || !target->agent)
++		return false;
++
++	return juice_add_remote_candidate(target->agent.get(), string(candidate).c_str()) >= 0;
+ }
+ 
+ void IceTransport::gatherLocalCandidates(string mid, std::vector<IceServer> additionalIceServers) {
+-	mMid = std::move(mid);
+-
+ 	std::shuffle(additionalIceServers.begin(), additionalIceServers.end(), utils::random_engine());
+ 	for (const auto &server : additionalIceServers)
+ 		addIceServer(server);
+ 
++	shared_ptr<AgentHandle> target;
++	shared_ptr<AgentHandle> singlePortOldAgent;
++	{
++		std::lock_guard lock(mAgentMutex);
++		mMid = std::move(mid);
++		target = mPendingAgent ? mPendingAgent : mAgent;
++		if (mPendingAgent && mAgent && mConcurrencyMode != JUICE_CONCURRENCY_MODE_MUX &&
++		    mPortRangeBegin != 0 && mPortRangeBegin == mPortRangeEnd) {
++			// Single fixed port without UDP mux cannot bind two sockets simultaneously (C5).
++			singlePortOldAgent = std::move(mAgent);
++			mActiveSendReady.store(false, std::memory_order_release);
++		}
++	}
++
++	if (singlePortOldAgent) {
++		singlePortOldAgent->acceptMedia.store(false, std::memory_order_release);
++		// Wait for transient in-flight callers (e.g. send / getSelectedCandidatePair) to drop
++		// their stack copy of the detached mAgent so juice_destroy() synchronously closes the
++		// single fixed UDP socket before juice_gather_candidates() binds the same port.
++		auto deadline = std::chrono::steady_clock::now() + 2s;
++		while (singlePortOldAgent.use_count() > 1 && std::chrono::steady_clock::now() < deadline)
++			std::this_thread::yield();
++		singlePortOldAgent.reset();
++	}
++
++	if (!target || !target->agent)
++		throw std::runtime_error("ICE agent not available");
++
++	target->gatheringStarted.store(true, std::memory_order_release);
++	target->gatheringState.store(GatheringState::InProgress, std::memory_order_release);
++
+ 	// Change state now as candidates calls can be synchronous
+ 	changeGatheringState(GatheringState::InProgress);
+ 
+-	if (juice_gather_candidates(mAgent.get()) < 0) {
++	if (juice_gather_candidates(target->agent.get()) < 0) {
+ 		throw std::runtime_error("Failed to gather local ICE candidates");
+ 	}
+ }
+ 
+ optional<string> IceTransport::getLocalAddress() const {
++	shared_ptr<AgentHandle> active;
++	{
++		std::lock_guard lock(mAgentMutex);
++		active = mAgent;
++	}
++	if (!active || !active->agent)
++		return nullopt;
++
+ 	char str[JUICE_MAX_ADDRESS_STRING_LEN];
+-	if (juice_get_selected_addresses(mAgent.get(), str, JUICE_MAX_ADDRESS_STRING_LEN, nullptr, 0) ==
+-	    0) {
++	if (juice_get_selected_addresses(active->agent.get(), str, JUICE_MAX_ADDRESS_STRING_LEN,
++	                                 nullptr, 0) == 0) {
+ 		return std::make_optional(string(str));
+ 	}
+ 	return nullopt;
+ }
+ optional<string> IceTransport::getRemoteAddress() const {
++	shared_ptr<AgentHandle> active;
++	{
++		std::lock_guard lock(mAgentMutex);
++		active = mAgent;
++	}
++	if (!active || !active->agent)
++		return nullopt;
++
+ 	char str[JUICE_MAX_ADDRESS_STRING_LEN];
+-	if (juice_get_selected_addresses(mAgent.get(), nullptr, 0, str, JUICE_MAX_ADDRESS_STRING_LEN) ==
+-	    0) {
++	if (juice_get_selected_addresses(active->agent.get(), nullptr, 0, str,
++	                                 JUICE_MAX_ADDRESS_STRING_LEN) == 0) {
+ 		return std::make_optional(string(str));
+ 	}
+ 	return nullopt;
+ }
+ 
+ bool IceTransport::getSelectedCandidatePair(Candidate *local, Candidate *remote) {
++	shared_ptr<AgentHandle> active;
++	string mid;
++	{
++		std::lock_guard lock(mAgentMutex);
++		active = mAgent;
++		mid = mMid;
++	}
++	if (!active || !active->agent)
++		return false;
++
+ 	char sdpLocal[JUICE_MAX_CANDIDATE_SDP_STRING_LEN];
+ 	char sdpRemote[JUICE_MAX_CANDIDATE_SDP_STRING_LEN];
+-	if (juice_get_selected_candidates(mAgent.get(), sdpLocal, JUICE_MAX_CANDIDATE_SDP_STRING_LEN,
+-	                                  sdpRemote, JUICE_MAX_CANDIDATE_SDP_STRING_LEN) == 0) {
++	if (juice_get_selected_candidates(active->agent.get(), sdpLocal,
++	                                  JUICE_MAX_CANDIDATE_SDP_STRING_LEN, sdpRemote,
++	                                  JUICE_MAX_CANDIDATE_SDP_STRING_LEN) == 0) {
+ 		if (local) {
+-			*local = Candidate(sdpLocal, mMid);
++			*local = Candidate(sdpLocal, mid);
+ 			local->resolve(Candidate::ResolveMode::Simple);
+ 		}
+ 		if (remote) {
+-			*remote = Candidate(sdpRemote, mMid);
++			*remote = Candidate(sdpRemote, mid);
+ 			remote->resolve(Candidate::ResolveMode::Simple);
+ 		}
+ 		return true;
+@@ -285,8 +542,7 @@ bool IceTransport::getSelectedCandidatePair(Candidate *local, Candidate *remote)
+ }
+ 
+ bool IceTransport::send(message_ptr message) {
+-	auto s = state();
+-	if (!message || (s != State::Connected && s != State::Completed))
++	if (!message || !mActiveSendReady.load(std::memory_order_acquire))
+ 		return false;
+ 
+ 	PLOG_VERBOSE << "Send size=" << message->size();
+@@ -294,15 +550,23 @@ bool IceTransport::send(message_ptr message) {
+ }
+ 
+ bool IceTransport::outgoing(message_ptr message) {
++	shared_ptr<AgentHandle> active;
++	{
++		std::lock_guard lock(mAgentMutex);
++		active = mAgent;
++	}
++	if (!active || !active->agent)
++		return false;
++
+ 	// Explicit Congestion Notification takes the least-significant 2 bits of the DS field
+ 	int ds = int(message->dscp << 2);
+-	return juice_send_diffserv(mAgent.get(), reinterpret_cast<const char *>(message->data()),
++	return juice_send_diffserv(active->agent.get(), reinterpret_cast<const char *>(message->data()),
+ 	                           message->size(), ds) >= 0;
+ }
+ 
+ void IceTransport::changeGatheringState(GatheringState state) {
+ 	if (mGatheringState.exchange(state) != state)
+-		mGatheringStateChangeCallback(mGatheringState);
++		mGatheringStateChangeCallback(state);
+ }
+ 
+ void IceTransport::processStateChange(unsigned int state) {
+@@ -326,23 +590,93 @@ void IceTransport::processStateChange(unsigned int state) {
+ }
+ 
+ void IceTransport::processCandidate(const string &candidate) {
+-	mCandidateCallback(Candidate(candidate, mMid));
++	string mid;
++	{
++		std::lock_guard lock(mAgentMutex);
++		mid = mMid;
++	}
++	mCandidateCallback(Candidate(candidate, mid));
+ }
+ 
+ void IceTransport::processGatheringDone() { changeGatheringState(GatheringState::Complete); }
+ 
+ void IceTransport::StateChangeCallback(juice_agent_t *, juice_state_t state, void *user_ptr) {
+-	auto iceTransport = static_cast<rtc::impl::IceTransport *>(user_ptr);
++	auto *handle = static_cast<AgentHandle *>(user_ptr);
++	if (!handle || !handle->ctrl)
++		return;
++
++	std::shared_lock ctrlLock(handle->ctrl->rwMutex);
++	auto *iceTransport = handle->ctrl->owner;
++	if (!iceTransport)
++		return;
++
+ 	try {
+-		iceTransport->processStateChange(static_cast<unsigned int>(state));
++		handle->lastState.store(state, std::memory_order_release);
++
++		shared_ptr<AgentHandle> toRetire;
++		bool emitState = false;
++		bool emitConnectedFirst = false;
++		unsigned int stateToEmit = static_cast<unsigned int>(state);
++
++		{
++			std::lock_guard lock(iceTransport->mAgentMutex);
++			if (handle == iceTransport->mPendingAgent.get()) {
++				if (state == JUICE_STATE_CONNECTED || state == JUICE_STATE_COMPLETED) {
++					toRetire = std::move(iceTransport->mAgent);
++					iceTransport->mAgent = std::move(iceTransport->mPendingAgent);
++					iceTransport->mActiveSendReady.store(true, std::memory_order_release);
++					emitState = true;
++					if (state == JUICE_STATE_COMPLETED)
++						emitConnectedFirst = true;
++				} else if (state == JUICE_STATE_CONNECTING) {
++					emitState = true;
++				} else if (state == JUICE_STATE_FAILED) {
++					toRetire = std::move(iceTransport->mPendingAgent);
++					if (iceTransport->mAgent)
++						iceTransport->mTargetGeneration = iceTransport->mAgent->generation;
++					emitState = true;
++				}
++			} else if (handle == iceTransport->mAgent.get()) {
++				bool sendReady =
++				    (state == JUICE_STATE_CONNECTED || state == JUICE_STATE_COMPLETED);
++				iceTransport->mActiveSendReady.store(sendReady, std::memory_order_release);
++				// Suppress all old-agent state emissions while a restart shadow agent is active;
++				// rollbackPendingRestart() replays mAgent->lastState if the restart is rolled back.
++				emitState = (iceTransport->mPendingAgent == nullptr);
++			} else {
++				return;
++			}
++		}
++
++		if (toRetire)
++			iceTransport->retireAgentAsync(std::move(toRetire));
++
++		if (emitState) {
++			if (emitConnectedFirst)
++				iceTransport->processStateChange(JUICE_STATE_CONNECTED);
++			iceTransport->processStateChange(stateToEmit);
++		}
+ 	} catch (const std::exception &e) {
+ 		PLOG_WARNING << e.what();
+ 	}
+ }
+ 
+ void IceTransport::CandidateCallback(juice_agent_t *, const char *sdp, void *user_ptr) {
+-	auto iceTransport = static_cast<rtc::impl::IceTransport *>(user_ptr);
++	auto *handle = static_cast<AgentHandle *>(user_ptr);
++	if (!handle || !handle->ctrl)
++		return;
++
++	std::shared_lock ctrlLock(handle->ctrl->rwMutex);
++	auto *iceTransport = handle->ctrl->owner;
++	if (!iceTransport)
++		return;
++
+ 	try {
++		{
++			std::lock_guard lock(iceTransport->mAgentMutex);
++			if (handle->generation != iceTransport->mTargetGeneration)
++				return;
++		}
+ 		iceTransport->processCandidate(sdp);
+ 	} catch (const std::exception &e) {
+ 		PLOG_WARNING << e.what();
+@@ -350,8 +684,22 @@ void IceTransport::CandidateCallback(juice_agent_t *, const char *sdp, void *use
+ }
+ 
+ void IceTransport::GatheringDoneCallback(juice_agent_t *, void *user_ptr) {
+-	auto iceTransport = static_cast<rtc::impl::IceTransport *>(user_ptr);
++	auto *handle = static_cast<AgentHandle *>(user_ptr);
++	if (!handle || !handle->ctrl)
++		return;
++
++	std::shared_lock ctrlLock(handle->ctrl->rwMutex);
++	auto *iceTransport = handle->ctrl->owner;
++	if (!iceTransport)
++		return;
++
+ 	try {
++		handle->gatheringState.store(GatheringState::Complete, std::memory_order_release);
++		{
++			std::lock_guard lock(iceTransport->mAgentMutex);
++			if (handle->generation != iceTransport->mTargetGeneration)
++				return;
++		}
+ 		iceTransport->processGatheringDone();
+ 	} catch (const std::exception &e) {
+ 		PLOG_WARNING << e.what();
+@@ -359,7 +707,15 @@ void IceTransport::GatheringDoneCallback(juice_agent_t *, void *user_ptr) {
+ }
+ 
+ void IceTransport::RecvCallback(juice_agent_t *, const char *data, size_t size, void *user_ptr) {
+-	auto iceTransport = static_cast<rtc::impl::IceTransport *>(user_ptr);
++	auto *handle = static_cast<AgentHandle *>(user_ptr);
++	if (!handle || !handle->ctrl)
++		return;
++
++	std::shared_lock ctrlLock(handle->ctrl->rwMutex);
++	auto *iceTransport = handle->ctrl->owner;
++	if (!iceTransport || !handle->acceptMedia.load(std::memory_order_relaxed))
++		return;
++
+ 	try {
+ 		PLOG_VERBOSE << "Incoming size=" << size;
+ 		auto b = reinterpret_cast<const byte *>(data);
+@@ -597,6 +953,19 @@ void IceTransport::setIceAttributes([[maybe_unused]] string uFrag, [[maybe_unuse
+ 	    << "Setting custom ICE attributes is not supported with libnice, please use libjuice";
+ }
+ 
++void IceTransport::beginRestart([[maybe_unused]] optional<string> uFrag,
++                                [[maybe_unused]] optional<string> pwd) {
++	PLOG_WARNING << "ICE restart is not supported with libnice, please use libjuice";
++}
++
++void IceTransport::rollbackPendingRestart() {}
++
++bool IceTransport::isGatheringStarted() const {
++	return mGatheringState.load() != GatheringState::New;
++}
++
++bool IceTransport::hasPendingRestart() const { return false; }
++
+ void IceTransport::addIceServer(IceServer server) {
+ 	if (server.hostname.empty())
+ 		return;
+@@ -701,6 +1070,10 @@ IceTransport::~IceTransport() {
+ 
+ Description::Role IceTransport::role() const { return mRole; }
+ 
++IceTransport::GatheringState IceTransport::gatheringState() const {
++	return mGatheringState.load();
++}
++
+ Description IceTransport::getLocalDescription(Description::Type type) const {
+ 	// RFC 8445: The initiating agent that started the ICE processing MUST take the controlling
+ 	// role, and the other MUST take the controlled role.
+@@ -825,7 +1198,7 @@ bool IceTransport::outgoing(message_ptr message) {
+ 
+ void IceTransport::changeGatheringState(GatheringState state) {
+ 	if (mGatheringState.exchange(state) != state)
+-		mGatheringStateChangeCallback(mGatheringState);
++		mGatheringStateChangeCallback(state);
+ }
+ 
+ void IceTransport::processTimeout() {
+diff --git a/src/impl/icetransport.hpp b/src/impl/icetransport.hpp
+index 4baa4a8..2b652e5 100644
+--- a/src/impl/icetransport.hpp
++++ b/src/impl/icetransport.hpp
+@@ -25,7 +25,9 @@
+ #include <atomic>
+ #include <chrono>
+ #include <mutex>
++#include <shared_mutex>
+ #include <thread>
++#include <vector>
+ 
+ namespace rtc::impl {
+ 
+@@ -51,6 +53,10 @@ public:
+ 	bool addRemoteCandidate(const Candidate &candidate);
+ 	void gatherLocalCandidates(string mid, std::vector<IceServer> additionalIceServers = {});
+ 	void setIceAttributes(string uFrag, string pwd);
++	void beginRestart(optional<string> uFrag = nullopt, optional<string> pwd = nullopt);
++	void rollbackPendingRestart();
++	bool isGatheringStarted() const;
++	bool hasPendingRestart() const;
+ 
+ 	optional<string> getLocalAddress() const;
+ 	optional<string> getRemoteAddress() const;
+@@ -80,8 +86,43 @@ private:
+ 	gathering_state_callback mGatheringStateChangeCallback;
+ 
+ #if !USE_NICE
+-	unique_ptr<juice_agent_t, void (*)(juice_agent_t *)> mAgent;
+-	int mTurnServersAdded = 0;
++	struct DispatchControl {
++		std::shared_mutex rwMutex;
++		IceTransport *owner = nullptr;
++	};
++
++	struct AgentHandle {
++		shared_ptr<DispatchControl> ctrl;
++		uint64_t generation = 0;
++		std::atomic<bool> acceptMedia{true};
++		std::atomic<bool> gatheringStarted{false};
++		std::atomic<bool> remoteDescriptionSet{false};
++		std::atomic<juice_state_t> lastState{JUICE_STATE_DISCONNECTED};
++		std::atomic<GatheringState> gatheringState{GatheringState::New};
++		std::atomic<int> turnServersAdded{0};
++		// Declared last so juice_destroy() runs first on destruction, before ctrl/atomics are destroyed.
++		unique_ptr<juice_agent_t, void (*)(juice_agent_t *)> agent{nullptr, juice_destroy};
++	};
++
++	shared_ptr<AgentHandle> createAgent(uint64_t generation);
++	void retireAgentAsync(shared_ptr<AgentHandle> handle);
++
++	juice_concurrency_mode_t mConcurrencyMode = JUICE_CONCURRENCY_MODE_POLL;
++	optional<string> mBindAddress;
++	uint16_t mPortRangeBegin = 0;
++	uint16_t mPortRangeEnd = 0;
++	bool mEnableIceTcp = false;
++	optional<IceServer> mStunServer;
++	std::vector<IceServer> mTurnServers;
++	mutable std::mutex mConfigMutex;
++
++	shared_ptr<DispatchControl> mCtrl;
++	mutable std::mutex mAgentMutex;
++	shared_ptr<AgentHandle> mAgent;
++	shared_ptr<AgentHandle> mPendingAgent;
++	uint64_t mGenerationCounter = 0;
++	uint64_t mTargetGeneration = 0;
++	std::atomic<bool> mActiveSendReady{false};
+ 
+ 	static void StateChangeCallback(juice_agent_t *agent, juice_state_t state, void *user_ptr);
+ 	static void CandidateCallback(juice_agent_t *agent, const char *sdp, void *user_ptr);
+diff --git a/src/impl/peerconnection.cpp b/src/impl/peerconnection.cpp
+index 930f10e..b554bfd 100644
+--- a/src/impl/peerconnection.cpp
++++ b/src/impl/peerconnection.cpp
+@@ -164,28 +164,45 @@ shared_ptr<IceTransport> PeerConnection::initIceTransport() {
+ 		    [this, weak_this = weak_from_this()](IceTransport::State transportState) {
+ 			    if (auto locked = weak_this.lock())
+ 				    std::invoke([=]() {
++					    auto restoreConnectedIfUpperReady = [&]() {
++						    auto dtls = std::atomic_load(&mDtlsTransport);
++						    if (!dtls || dtls->state() != Transport::State::Connected)
++							    return;
++						    auto remote = remoteDescription();
++						    if (remote && remote->hasApplication()) {
++							    auto sctp = std::atomic_load(&mSctpTransport);
++							    if (!sctp || sctp->state() != Transport::State::Connected)
++								    return;
++						    }
++						    changeState(State::Connected);
++					    };
++
+ 					    switch (transportState) {
+-					    case IceTransport::State::Connecting:
++					    case IceTransport::State::Connecting: {
+ 						    changeIceState(IceState::Checking);
+-						    changeState(State::Connecting);
++						    State cur = state.load();
++						    if (cur == State::New || cur == State::Failed ||
++						        cur == State::Disconnected)
++							    changeState(State::Connecting);
+ 						    break;
++					    }
+ 					    case IceTransport::State::Connected:
+ 						    changeIceState(IceState::Connected);
+ 						    if (remoteDescription())
+ 							    initDtlsTransport();
++						    restoreConnectedIfUpperReady();
+ 						    break;
+ 					    case IceTransport::State::Completed:
+ 						    changeIceState(IceState::Completed);
++						    restoreConnectedIfUpperReady();
+ 						    break;
+ 					    case IceTransport::State::Failed:
+ 						    changeIceState(IceState::Failed);
+ 						    changeState(State::Failed);
+-						    mProcessor.enqueue(&PeerConnection::remoteClose, shared_from_this());
+ 						    break;
+ 					    case IceTransport::State::Disconnected:
+ 						    changeIceState(IceState::Disconnected);
+ 						    changeState(State::Disconnected);
+-						    mProcessor.enqueue(&PeerConnection::remoteClose, shared_from_this());
+ 						    break;
+ 					    default:
+ 						    // Ignore
+@@ -197,6 +214,9 @@ shared_ptr<IceTransport> PeerConnection::initIceTransport() {
+ 			    if (auto locked = weak_this.lock())
+ 				    std::invoke([=]() {
+ 					    switch (gatheringState) {
++					    case IceTransport::GatheringState::New:
++						    changeGatheringState(GatheringState::New);
++						    break;
+ 					    case IceTransport::GatheringState::InProgress:
+ 						    changeGatheringState(GatheringState::InProgress);
+ 						    break;
+@@ -433,15 +453,62 @@ void PeerConnection::endLocalCandidates() {
+ void PeerConnection::rollbackLocalDescription() {
+ 	PLOG_DEBUG << "Rolling back pending local description";
+ 
+-	std::unique_lock lock(mLocalDescriptionMutex);
+-	if (mCurrentLocalDescription) {
+-		std::vector<Candidate> existingCandidates;
+-		if (mLocalDescription)
+-			existingCandidates = mLocalDescription->extractCandidates();
++	bool rolledBackIceRestart = false;
++	{
++		std::unique_lock lock(mLocalDescriptionMutex);
++		if (mCurrentLocalDescription) {
++			std::vector<Candidate> existingCandidates;
++			if (mLocalDescription) {
++				bool sameIceCreds =
++				    (mLocalDescription->iceUfrag() == mCurrentLocalDescription->iceUfrag() &&
++				     mLocalDescription->icePwd() == mCurrentLocalDescription->icePwd());
++				if (sameIceCreds)
++					existingCandidates = mLocalDescription->extractCandidates();
++				else
++					rolledBackIceRestart = true;
++			}
++
++			mLocalDescription.emplace(std::move(*mCurrentLocalDescription));
++			if (!existingCandidates.empty())
++				mLocalDescription->addCandidates(std::move(existingCandidates));
++			mCurrentLocalDescription.reset();
++		}
++	}
++
++	if (auto iceTransport = std::atomic_load(&mIceTransport);
++	    iceTransport && (rolledBackIceRestart || iceTransport->hasPendingRestart())) {
++		iceTransport->rollbackPendingRestart();
++	}
++}
+ 
+-		mLocalDescription.emplace(std::move(*mCurrentLocalDescription));
+-		mLocalDescription->addCandidates(std::move(existingCandidates));
+-		mCurrentLocalDescription.reset();
++void PeerConnection::rollbackRemoteDescription() {
++	PLOG_DEBUG << "Rolling back pending remote description";
++
++	bool rolledBackIceRestart = false;
++	{
++		std::unique_lock lock(mRemoteDescriptionMutex);
++		if (mCurrentRemoteDescription) {
++			std::vector<Candidate> existingCandidates;
++			if (mRemoteDescription) {
++				bool sameIceCreds =
++				    (mRemoteDescription->iceUfrag() == mCurrentRemoteDescription->iceUfrag() &&
++				     mRemoteDescription->icePwd() == mCurrentRemoteDescription->icePwd());
++				if (sameIceCreds)
++					existingCandidates = mRemoteDescription->extractCandidates();
++				else
++					rolledBackIceRestart = true;
++			}
++
++			mRemoteDescription.emplace(std::move(*mCurrentRemoteDescription));
++			if (!existingCandidates.empty())
++				mRemoteDescription->addCandidates(std::move(existingCandidates));
++			mCurrentRemoteDescription.reset();
++		}
++	}
++
++	if (auto iceTransport = std::atomic_load(&mIceTransport);
++	    iceTransport && (rolledBackIceRestart || iceTransport->hasPendingRestart())) {
++		iceTransport->rollbackPendingRestart();
+ 	}
+ }
+ 
+@@ -1099,12 +1166,16 @@ void PeerConnection::processLocalDescription(Description description) {
+ 
+ 		std::vector<Candidate> existingCandidates;
+ 		if (mLocalDescription) {
+-			existingCandidates = mLocalDescription->extractCandidates();
++			bool sameIceCreds = (mLocalDescription->iceUfrag() == description.iceUfrag() &&
++			                     mLocalDescription->icePwd() == description.icePwd());
++			if (sameIceCreds)
++				existingCandidates = mLocalDescription->extractCandidates();
+ 			mCurrentLocalDescription.emplace(std::move(*mLocalDescription));
+ 		}
+ 
+ 		mLocalDescription.emplace(description);
+-		mLocalDescription->addCandidates(std::move(existingCandidates));
++		if (!existingCandidates.empty())
++			mLocalDescription->addCandidates(std::move(existingCandidates));
+ 	}
+ 
+ 	mProcessor.enqueue(&PeerConnection::trigger<Description>, shared_from_this(),
+@@ -1131,7 +1202,7 @@ void PeerConnection::processLocalCandidate(Candidate candidate) {
+ 	                   &localCandidateCallback, std::move(candidate));
+ }
+ 
+-void PeerConnection::processRemoteDescription(Description description) {
++void PeerConnection::processRemoteDescription(Description description, bool forceFlushCandidates) {
+ 	// Create tracks from remote description
+ 	for (int i = 0; i < description.mediaCount(); ++i) {
+ 		auto media = description.media(i);
+@@ -1181,14 +1252,29 @@ void PeerConnection::processRemoteDescription(Description description) {
+ 
+ 	{
+ 		// Set as remote description
++		auto iceTransport = std::atomic_load(&mIceTransport);
++		bool flushCandidates =
++		    forceFlushCandidates || (iceTransport && iceTransport->hasPendingRestart());
+ 		std::lock_guard lock(mRemoteDescriptionMutex);
+ 
+ 		std::vector<Candidate> existingCandidates;
+-		if (mRemoteDescription)
+-			existingCandidates = mRemoteDescription->extractCandidates();
++		if (mRemoteDescription) {
++			bool sameIceCreds = (mRemoteDescription->iceUfrag() == description.iceUfrag() &&
++			                     mRemoteDescription->icePwd() == description.icePwd());
++			if (sameIceCreds && !flushCandidates)
++				existingCandidates = mRemoteDescription->extractCandidates();
++
++			if (description.type() == Description::Type::Offer ||
++			    description.type() == Description::Type::Pranswer) {
++				mCurrentRemoteDescription.emplace(std::move(*mRemoteDescription));
++			} else {
++				mCurrentRemoteDescription.reset();
++			}
++		}
+ 
+ 		mRemoteDescription.emplace(description);
+-		mRemoteDescription->addCandidates(std::move(existingCandidates));
++		if (!existingCandidates.empty())
++			mRemoteDescription->addCandidates(std::move(existingCandidates));
+ 	}
+ 
+ 	auto dtlsTransport = std::atomic_load(&mDtlsTransport);
+diff --git a/src/impl/peerconnection.hpp b/src/impl/peerconnection.hpp
+index 7b54cf8..5e04b97 100644
+--- a/src/impl/peerconnection.hpp
++++ b/src/impl/peerconnection.hpp
+@@ -53,6 +53,7 @@ struct PeerConnection : std::enable_shared_from_this<PeerConnection> {
+ 
+ 	void endLocalCandidates();
+ 	void rollbackLocalDescription();
++	void rollbackRemoteDescription();
+ 	bool checkFingerprint(const std::string &fingerprint);
+ 	void forwardMessage(message_ptr message);
+ 	void forwardMedia(message_ptr message);
+@@ -78,7 +79,7 @@ struct PeerConnection : std::enable_shared_from_this<PeerConnection> {
+ 	void populateLocalDescription(Description &description) const;
+ 	void processLocalDescription(Description description);
+ 	void processLocalCandidate(Candidate candidate);
+-	void processRemoteDescription(Description description);
++	void processRemoteDescription(Description description, bool forceFlushCandidates = false);
+ 	void processRemoteCandidate(Candidate candidate);
+ 	string localBundleMid() const;
+ 
+@@ -144,6 +145,7 @@ private:
+ 	mutable std::mutex mLocalDescriptionMutex;
+ 
+ 	optional<Description> mRemoteDescription;
++	optional<Description> mCurrentRemoteDescription;
+ 	CertificateFingerprint::Algorithm mRemoteFingerprintAlgorithm = CertificateFingerprint::Algorithm::Sha256;
+ 	optional<string> mRemoteFingerprint;
+ 	mutable std::mutex mRemoteDescriptionMutex;
+diff --git a/src/peerconnection.cpp b/src/peerconnection.cpp
+index 53af4b6..6a842f8 100644
+--- a/src/peerconnection.cpp
++++ b/src/peerconnection.cpp
+@@ -142,19 +142,38 @@ void PeerConnection::setLocalDescription(Description::Type type, LocalDescriptio
+ 	if (!iceTransport)
+ 		return; // closed
+ 
++	bool startedRestart = false;
+ 	if (init.iceUfrag && init.icePwd) {
+-		PLOG_DEBUG << "Setting custom ICE attributes, ufrag=\"" << *init.iceUfrag << "\", pwd=\"" << *init.icePwd << "\"";
+-		iceTransport->setIceAttributes(*init.iceUfrag, *init.icePwd);
++		auto prevLocal = impl()->localDescription();
++		bool credsChanged = prevLocal && (prevLocal->iceUfrag() != init.iceUfrag ||
++		                                  prevLocal->icePwd() != init.icePwd);
++		if (type == Description::Type::Offer &&
++		    (credsChanged || (!prevLocal && iceTransport->isGatheringStarted()))) {
++			PLOG_DEBUG << "Starting ICE restart with custom ICE attributes, ufrag=\""
++			           << *init.iceUfrag << "\", pwd=\"" << *init.icePwd << "\"";
++			iceTransport->beginRestart(*init.iceUfrag, *init.icePwd);
++			startedRestart = true;
++		} else {
++			PLOG_DEBUG << "Setting custom ICE attributes, ufrag=\"" << *init.iceUfrag
++			           << "\", pwd=\"" << *init.icePwd << "\"";
++			iceTransport->setIceAttributes(*init.iceUfrag, *init.icePwd);
++		}
+ 	}
+ 
+-	Description local = iceTransport->getLocalDescription(type);
+-	impl()->populateLocalDescription(local);
+-
+-	// There might be no media at this point, for instance if the user deleted tracks
+-	if (local.mediaCount() == 0)
+-		throw std::runtime_error("No DataChannel or Track to negotiate");
+-
+-	impl()->processLocalDescription(std::move(local));
++	try {
++		Description local = iceTransport->getLocalDescription(type);
++		impl()->populateLocalDescription(local);
++
++		// There might be no media at this point, for instance if the user deleted tracks
++		if (local.mediaCount() == 0)
++			throw std::runtime_error("No DataChannel or Track to negotiate");
++
++		impl()->processLocalDescription(std::move(local));
++	} catch (...) {
++		if (startedRestart)
++			iceTransport->rollbackPendingRestart();
++		throw;
++	}
+ 
+ 	impl()->changeSignalingState(newSignalingState);
+ 	signalingLock.unlock();
+@@ -165,7 +184,8 @@ void PeerConnection::setLocalDescription(Description::Type type, LocalDescriptio
+ 			setLocalDescription(Description::Type::Offer);
+ 	}
+ 
+-	if (impl()->gatheringState == GatheringState::New && !impl()->config.disableAutoGathering) {
++	if (iceTransport->gatheringState() == impl::IceTransport::GatheringState::New &&
++	    !impl()->config.disableAutoGathering) {
+ 		iceTransport->gatherLocalCandidates(impl()->localBundleMid());
+ 	}
+ }
+@@ -175,7 +195,7 @@ void PeerConnection::gatherLocalCandidates(std::vector<IceServer> additionalIceS
+ 	if (!iceTransport || !localDescription())
+ 		throw std::logic_error("Local description has not been set before gathering");
+ 
+-	if (impl()->gatheringState == GatheringState::New) {
++	if (iceTransport->gatheringState() == impl::IceTransport::GatheringState::New) {
+ 		iceTransport->gatherLocalCandidates(impl()->localBundleMid(), additionalIceServers);
+ 	} else {
+ 		PLOG_WARNING << "Candidates gathering already started";
+@@ -187,8 +207,12 @@ void PeerConnection::setRemoteDescription(Description description) {
+ 	PLOG_VERBOSE << "Setting remote description: " << string(description);
+ 
+ 	if (description.type() == Description::Type::Rollback) {
+-		// This is mostly useless because we accept any offer
+ 		PLOG_VERBOSE << "Rolling back pending remote description";
++		SignalingState signalingState = impl()->signalingState.load();
++		if (signalingState == SignalingState::HaveRemoteOffer ||
++		    signalingState == SignalingState::HaveRemotePranswer) {
++			impl()->rollbackRemoteDescription();
++		}
+ 		impl()->changeSignalingState(SignalingState::Stable);
+ 		return;
+ 	}
+@@ -260,9 +284,38 @@ void PeerConnection::setRemoteDescription(Description description) {
+ 	if (!iceTransport)
+ 		return; // closed
+ 
+-	iceTransport->setRemoteDescription(description); // ICE transport might reject the description
++	auto prevRemote = impl()->remoteDescription();
++	bool remoteIceChanged =
++	    prevRemote && (prevRemote->iceUfrag() != description.iceUfrag() ||
++	                   prevRemote->icePwd() != description.icePwd());
++
++	bool startedRemoteRestart = false;
++	if (remoteIceChanged) {
++		if (impl()->getDtlsTransport() && prevRemote->fingerprint() && description.fingerprint() &&
++		    (prevRemote->fingerprint()->algorithm != description.fingerprint()->algorithm ||
++		     prevRemote->fingerprint()->value != description.fingerprint()->value)) {
++			throw std::invalid_argument(
++			    "Remote description cannot change DTLS fingerprint during ICE restart");
++		}
++
++		if (description.type() == Description::Type::Offer) {
++			PLOG_DEBUG << "Detected remote-initiated ICE restart in remote offer";
++			iceTransport->beginRestart();
++			startedRemoteRestart = true;
++		}
++	}
++
++	bool forceFlushCandidates = remoteIceChanged || iceTransport->hasPendingRestart();
++
++	try {
++		iceTransport->setRemoteDescription(description); // ICE transport might reject the description
++	} catch (...) {
++		if (startedRemoteRestart)
++			iceTransport->rollbackPendingRestart();
++		throw;
++	}
+ 
+-	impl()->processRemoteDescription(std::move(description));
++	impl()->processRemoteDescription(std::move(description), forceFlushCandidates);
+ 	impl()->changeSignalingState(newSignalingState);
+ 	signalingLock.unlock();
+ 

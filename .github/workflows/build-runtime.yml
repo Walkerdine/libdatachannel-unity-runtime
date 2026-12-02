@@ -89,23 +89,32 @@ jobs:
             git clone --depth 1 --branch $tag --recurse-submodules --shallow-submodules https://github.com/paullouisageneau/libdatachannel.git deps/libdatachannel
           }
 
-      - name: Apply Windows Root CA TLS verification patch
+      - name: Apply libdatachannel & libjuice patches
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $patch = (Resolve-Path "patches/windows-root-ca.patch").Path
-          $PSNativeCommandUseErrorActionPreference = $false
-          git -C deps/libdatachannel apply --ignore-whitespace --reverse --check $patch 2>$null
-          $alreadyApplied = ($LASTEXITCODE -eq 0)
-          $PSNativeCommandUseErrorActionPreference = $true
-          if ($alreadyApplied) {
-            Write-Host "Windows Root CA patch already applied."
-          } else {
-            git -C deps/libdatachannel apply --ignore-whitespace --check $patch
-            git -C deps/libdatachannel apply --ignore-whitespace $patch
-            Write-Host "Applied Windows Root CA TLS verification patch."
+          function Apply-PatchIdempotent([string]$RepoDir, [string]$PatchRel) {
+            $patch = (Resolve-Path $PatchRel).Path
+            $PSNativeCommandUseErrorActionPreference = $false
+            git -C $RepoDir apply --ignore-whitespace --reverse --check $patch 2>$null
+            $alreadyApplied = ($LASTEXITCODE -eq 0)
+            $PSNativeCommandUseErrorActionPreference = $true
+            if ($alreadyApplied) {
+              Write-Host "Patch already applied ($PatchRel -> $RepoDir)."
+            } else {
+              git -C $RepoDir apply --ignore-whitespace --check $patch
+              git -C $RepoDir apply --ignore-whitespace $patch
+              Write-Host "Applied patch $PatchRel -> $RepoDir."
+            }
           }
+          foreach ($p in @('patches/windows-root-ca.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch')) {
+            Apply-PatchIdempotent 'deps/libdatachannel' $p
+          }
+          if (-not (Test-Path 'deps/libdatachannel/deps/libjuice/src/conn_mux.c')) {
+            throw "Missing nested submodule deps/libdatachannel/deps/libjuice"
+          }
+          Apply-PatchIdempotent 'deps/libdatachannel/deps/libjuice' 'patches/libjuice-mux-restart.patch'
 
       - name: Resolve Visual Studio generator & dumpbin
         shell: pwsh
@@ -265,20 +274,32 @@ jobs:
             git clone --depth 1 --branch $tag --recurse-submodules --shallow-submodules https://github.com/paullouisageneau/libdatachannel.git deps/libdatachannel
           }
 
-      - name: Apply Windows Root CA patch (desktop-guarded for UWP safety)
+      - name: Apply libdatachannel & libjuice patches (desktop-guarded for UWP safety)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $patch = (Resolve-Path "patches/windows-root-ca.patch").Path
-          $PSNativeCommandUseErrorActionPreference = $false
-          git -C deps/libdatachannel apply --ignore-whitespace --reverse --check $patch 2>$null
-          $alreadyApplied = ($LASTEXITCODE -eq 0)
-          $PSNativeCommandUseErrorActionPreference = $true
-          if (-not $alreadyApplied) {
-            git -C deps/libdatachannel apply --ignore-whitespace --check $patch
-            git -C deps/libdatachannel apply --ignore-whitespace $patch
+          function Apply-PatchIdempotent([string]$RepoDir, [string]$PatchRel) {
+            $patch = (Resolve-Path $PatchRel).Path
+            $PSNativeCommandUseErrorActionPreference = $false
+            git -C $RepoDir apply --ignore-whitespace --reverse --check $patch 2>$null
+            $alreadyApplied = ($LASTEXITCODE -eq 0)
+            $PSNativeCommandUseErrorActionPreference = $true
+            if ($alreadyApplied) {
+              Write-Host "Patch already applied ($PatchRel -> $RepoDir)."
+            } else {
+              git -C $RepoDir apply --ignore-whitespace --check $patch
+              git -C $RepoDir apply --ignore-whitespace $patch
+              Write-Host "Applied patch $PatchRel -> $RepoDir."
+            }
           }
+          foreach ($p in @('patches/windows-root-ca.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch')) {
+            Apply-PatchIdempotent 'deps/libdatachannel' $p
+          }
+          if (-not (Test-Path 'deps/libdatachannel/deps/libjuice/src/conn_mux.c')) {
+            throw "Missing nested submodule deps/libdatachannel/deps/libjuice"
+          }
+          Apply-PatchIdempotent 'deps/libdatachannel/deps/libjuice' 'patches/libjuice-mux-restart.patch'
 
       - name: Resolve Visual Studio generator & dumpbin
         shell: pwsh
@@ -428,6 +449,27 @@ jobs:
             git clone --depth 1 --branch "${TAG}" --recurse-submodules --shallow-submodules https://github.com/paullouisageneau/libdatachannel.git deps/libdatachannel
           fi
 
+      - name: Apply libdatachannel & libjuice patches
+        run: |
+          set -euo pipefail
+          apply_patch() {
+            local dir="$1"
+            local patch_path
+            patch_path="$(pwd)/$2"
+            if git -C "$dir" apply --ignore-whitespace --reverse --check "$patch_path" 2>/dev/null; then
+              echo "Patch already applied ($2 -> $dir)"
+            else
+              git -C "$dir" apply --ignore-whitespace --check "$patch_path"
+              git -C "$dir" apply --ignore-whitespace "$patch_path"
+              echo "Applied patch $2 -> $dir"
+            fi
+          }
+          for p in patches/windows-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
+            apply_patch deps/libdatachannel "$p"
+          done
+          test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
+          apply_patch deps/libdatachannel/deps/libjuice patches/libjuice-mux-restart.patch
+
       - name: Install build dependencies (x86_64)
         if: ${{ !matrix.cross }}
         run: |
@@ -570,6 +612,27 @@ jobs:
             mkdir -p deps
             git clone --depth 1 --branch "${TAG}" --recurse-submodules --shallow-submodules https://github.com/paullouisageneau/libdatachannel.git deps/libdatachannel
           fi
+
+      - name: Apply libdatachannel & libjuice patches
+        run: |
+          set -euo pipefail
+          apply_patch() {
+            local dir="$1"
+            local patch_path
+            patch_path="$(pwd)/$2"
+            if git -C "$dir" apply --ignore-whitespace --reverse --check "$patch_path" 2>/dev/null; then
+              echo "Patch already applied ($2 -> $dir)"
+            else
+              git -C "$dir" apply --ignore-whitespace --check "$patch_path"
+              git -C "$dir" apply --ignore-whitespace "$patch_path"
+              echo "Applied patch $2 -> $dir"
+            fi
+          }
+          for p in patches/windows-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
+            apply_patch deps/libdatachannel "$p"
+          done
+          test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
+          apply_patch deps/libdatachannel/deps/libjuice patches/libjuice-mux-restart.patch
 
       - name: Install ninja
         run: brew install ninja
@@ -728,6 +791,27 @@ jobs:
             mkdir -p deps
             git clone --depth 1 --branch "${TAG}" --recurse-submodules --shallow-submodules https://github.com/paullouisageneau/libdatachannel.git deps/libdatachannel
           fi
+
+      - name: Apply libdatachannel & libjuice patches
+        run: |
+          set -euo pipefail
+          apply_patch() {
+            local dir="$1"
+            local patch_path
+            patch_path="$(pwd)/$2"
+            if git -C "$dir" apply --ignore-whitespace --reverse --check "$patch_path" 2>/dev/null; then
+              echo "Patch already applied ($2 -> $dir)"
+            else
+              git -C "$dir" apply --ignore-whitespace --check "$patch_path"
+              git -C "$dir" apply --ignore-whitespace "$patch_path"
+              echo "Applied patch $2 -> $dir"
+            fi
+          }
+          for p in patches/windows-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
+            apply_patch deps/libdatachannel "$p"
+          done
+          test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
+          apply_patch deps/libdatachannel/deps/libjuice patches/libjuice-mux-restart.patch
 
       - name: Install ninja
         run: brew install ninja
@@ -891,6 +975,27 @@ jobs:
             mkdir -p deps
             git clone --depth 1 --branch "${TAG}" --recurse-submodules --shallow-submodules https://github.com/paullouisageneau/libdatachannel.git deps/libdatachannel
           fi
+
+      - name: Apply libdatachannel & libjuice patches
+        run: |
+          set -euo pipefail
+          apply_patch() {
+            local dir="$1"
+            local patch_path
+            patch_path="$(pwd)/$2"
+            if git -C "$dir" apply --ignore-whitespace --reverse --check "$patch_path" 2>/dev/null; then
+              echo "Patch already applied ($2 -> $dir)"
+            else
+              git -C "$dir" apply --ignore-whitespace --check "$patch_path"
+              git -C "$dir" apply --ignore-whitespace "$patch_path"
+              echo "Applied patch $2 -> $dir"
+            fi
+          }
+          for p in patches/windows-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
+            apply_patch deps/libdatachannel "$p"
+          done
+          test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
+          apply_patch deps/libdatachannel/deps/libjuice patches/libjuice-mux-restart.patch
 
       - name: Install build dependencies
         run: |

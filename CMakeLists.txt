@@ -92,7 +92,7 @@ set(USE_NICE OFF CACHE BOOL "" FORCE)
 set(PREFER_SYSTEM_LIB OFF CACHE BOOL "" FORCE)
 set(CAPI_STDCALL OFF CACHE BOOL "" FORCE)
 
-option(DC_UNITY_PATCH_LOCAL_SUBMODULE "Allow CMake to patch local deps/libdatachannel in-place (required patches: windows-root-ca.patch and peer-stats-c-api.patch)" OFF)
+option(DC_UNITY_PATCH_LOCAL_SUBMODULE "Allow CMake to patch local deps/libdatachannel and deps/libjuice in-place (required patches: windows-root-ca.patch, peer-stats-c-api.patch, ice-restart.patch, libjuice-mux-restart.patch)" OFF)
 
 set(_dc_required_patches "")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/windows-root-ca.patch")
@@ -101,7 +101,16 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/peer-stats-c-api.patch")
     list(APPEND _dc_required_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/peer-stats-c-api.patch")
 endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/ice-restart.patch")
+    list(APPEND _dc_required_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/ice-restart.patch")
+endif()
 string(JOIN "|" _dc_required_patches_joined ${_dc_required_patches})
+
+set(_dc_libjuice_patches "")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/libjuice-mux-restart.patch")
+    list(APPEND _dc_libjuice_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/libjuice-mux-restart.patch")
+endif()
+string(JOIN "|" _dc_libjuice_patches_joined ${_dc_libjuice_patches})
 
 if(NOT DC_UNITY_FETCH_LIBDATACHANNEL AND EXISTS "${DC_UNITY_LIBDATACHANNEL_DIR}/CMakeLists.txt")
     message(STATUS "dc-unity: using local libdatachannel at ${DC_UNITY_LIBDATACHANNEL_DIR}")
@@ -121,8 +130,30 @@ if(NOT DC_UNITY_FETCH_LIBDATACHANNEL AND EXISTS "${DC_UNITY_LIBDATACHANNEL_DIR}/
         )
         if(NOT dc_patch_res EQUAL 0)
             message(FATAL_ERROR
-                "dc-unity: required patches (windows-root-ca.patch, peer-stats-c-api.patch) are not applied to ${DC_UNITY_LIBDATACHANNEL_DIR}. "
+                "dc-unity: required patches (windows-root-ca.patch, peer-stats-c-api.patch, ice-restart.patch) are not applied to ${DC_UNITY_LIBDATACHANNEL_DIR}. "
                 "Apply them manually, pass -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON, or pass -DDC_UNITY_FETCH_LIBDATACHANNEL=ON.")
+        endif()
+    endif()
+
+    if(_dc_libjuice_patches)
+        set(_dc_libjuice_dir "${DC_UNITY_LIBDATACHANNEL_DIR}/deps/libjuice")
+        if(NOT EXISTS "${_dc_libjuice_dir}/src/conn_mux.c")
+            message(FATAL_ERROR
+                "dc-unity: expected nested submodule libjuice at ${_dc_libjuice_dir} to apply libjuice-mux-restart.patch. "
+                "Run 'git submodule update --init --recursive' or pass -DDC_UNITY_FETCH_LIBDATACHANNEL=ON.")
+        endif()
+        execute_process(
+            COMMAND "${CMAKE_COMMAND}"
+                "-DPATCH_FILES=${_dc_libjuice_patches_joined}"
+                "-DWORK_DIR=${_dc_libjuice_dir}"
+                "-DCHECK_ONLY=${_dc_patch_check_only}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply-patch.cmake"
+            RESULT_VARIABLE dc_juice_patch_res
+        )
+        if(NOT dc_juice_patch_res EQUAL 0)
+            message(FATAL_ERROR
+                "dc-unity: required libjuice patch (libjuice-mux-restart.patch) is not applied to ${_dc_libjuice_dir}. "
+                "Apply it manually, pass -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON, or pass -DDC_UNITY_FETCH_LIBDATACHANNEL=ON.")
         endif()
     endif()
 
@@ -132,9 +163,16 @@ else()
     message(STATUS "dc-unity: fetching libdatachannel ${DC_UNITY_LIBDATACHANNEL_TAG}")
     set(DC_UNITY_FETCH_PATCH_ARGS "")
     if(_dc_required_patches)
+        set(_dc_fetch_extra_args "")
+        if(_dc_libjuice_patches)
+            set(_dc_fetch_extra_args
+                "-DEXTRA_WORK_DIR=deps/libjuice"
+                "-DEXTRA_PATCH_FILES=${_dc_libjuice_patches_joined}")
+        endif()
         set(DC_UNITY_FETCH_PATCH_ARGS
             PATCH_COMMAND "${CMAKE_COMMAND}"
                 "-DPATCH_FILES=${_dc_required_patches_joined}"
+                ${_dc_fetch_extra_args}
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply-patch.cmake")
     endif()
     FetchContent_Declare(
