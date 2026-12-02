@@ -1,5 +1,5 @@
 diff --git a/src/conn_mux.c b/src/conn_mux.c
-index b776f51..7813ac1 100644
+index b776f51..bc7644a 100644
 --- a/src/conn_mux.c
 +++ b/src/conn_mux.c
 @@ -43,6 +43,7 @@ typedef struct registry_impl {
@@ -10,15 +10,16 @@ index b776f51..7813ac1 100644
  	juice_cb_mux_incoming_t cb_mux_incoming;
  	void *mux_incoming_user_ptr;
  } registry_impl_t;
-@@ -50,6 +51,7 @@ typedef struct registry_impl {
+@@ -50,6 +51,8 @@ typedef struct registry_impl {
  typedef struct conn_impl {
  	conn_registry_t *registry;
  	timestamp_t next_timestamp;
 +	uint64_t id;
++	agent_stun_entry_t *promoted_selected;
  	bool finished;
  } conn_impl_t;
  
-@@ -121,6 +123,11 @@ static bool is_ready(const juice_agent_t *agent) {
+@@ -121,6 +124,11 @@ static bool is_ready(const juice_agent_t *agent) {
  	return true;
  }
  
@@ -30,7 +31,7 @@ index b776f51..7813ac1 100644
  static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *record,
                                     bool allow_deleted);
  static int insert_map_entry(registry_impl_t *impl, const addr_record_t *record,
-@@ -135,7 +142,8 @@ static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *r
+@@ -135,7 +143,8 @@ static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *r
  	while (true) {
  		map_entry_t *entry = impl->map + pos;
  		if (entry->type == MAP_ENTRY_TYPE_EMPTY ||
@@ -40,7 +41,7 @@ index b776f51..7813ac1 100644
  			break;
  
  		if (entry->type == MAP_ENTRY_TYPE_DELETED && allow_deleted)
-@@ -151,9 +159,14 @@ static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *r
+@@ -151,9 +160,14 @@ static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *r
  static int insert_map_entry(registry_impl_t *impl, const addr_record_t *record,
                              juice_agent_t *agent) {
  
@@ -57,23 +58,37 @@ index b776f51..7813ac1 100644
  		return insert_map_entry(impl, record, agent);
  	}
  
-@@ -332,16 +345,32 @@ int conn_mux_prepare(conn_registry_t *registry, struct pollfd *pfd, timestamp_t
+@@ -332,16 +346,46 @@ int conn_mux_prepare(conn_registry_t *registry, struct pollfd *pfd, timestamp_t
  	return count;
  }
  
-+static void promote_map_entry(registry_impl_t *impl, const addr_record_t *record,
++static bool promote_map_entry(registry_impl_t *impl, const addr_record_t *record,
 +                              juice_agent_t *agent) {
 +	addr_record_t mapped = *record;
 +	addr_unmap_inet6_v4mapped((struct sockaddr *)&mapped.addr, &mapped.len);
 +	map_entry_t *existing = find_map_entry(impl, &mapped, false);
-+	if (existing && existing->type == MAP_ENTRY_TYPE_FULL && existing->agent &&
-+	    existing->agent != agent && agent_is_connected(existing->agent)) {
-+		conn_impl_t *existing_conn = existing->agent->conn_impl;
-+		conn_impl_t *agent_conn = agent->conn_impl;
-+		if (existing_conn && agent_conn && existing_conn->id > agent_conn->id)
-+			return;
++	if (existing && existing->type == MAP_ENTRY_TYPE_FULL && existing->agent) {
++		if (existing->agent == agent)
++			return true;
++		if (agent_is_connected(existing->agent)) {
++			conn_impl_t *existing_conn = existing->agent->conn_impl;
++			conn_impl_t *agent_conn = agent->conn_impl;
++			if (existing_conn && agent_conn && existing_conn->id > agent_conn->id)
++				return true;
++		}
 +	}
-+	insert_map_entry(impl, &mapped, agent);
++	return insert_map_entry(impl, &mapped, agent) == 0;
++}
++
++static void maybe_promote_selected(registry_impl_t *registry_impl, juice_agent_t *agent) {
++	if (!agent_is_connected(agent))
++		return;
++	conn_impl_t *conn_impl = agent->conn_impl;
++	agent_stun_entry_t *selected = atomic_load(&agent->selected_entry);
++	if (selected && !selected->relay_entry && conn_impl->promoted_selected != selected) {
++		if (promote_map_entry(registry_impl, &selected->record, agent))
++			conn_impl->promoted_selected = selected;
++	}
 +}
 +
  static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t len,
@@ -93,7 +108,7 @@ index b776f51..7813ac1 100644
  	}
  
  	if (!is_stun_datagram(buf, len)) {
-@@ -369,12 +398,18 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t
+@@ -369,12 +413,18 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t
  		}
  		*separator = '\0';
  		const char *local_ufrag = username;
@@ -114,7 +129,7 @@ index b776f51..7813ac1 100644
  					return agent;
  				}
  			}
-@@ -402,20 +437,32 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t
+@@ -402,20 +452,32 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t
  			return NULL;
  		}
  	} else {
@@ -157,36 +172,32 @@ index b776f51..7813ac1 100644
  	}
  
  	return NULL;
-@@ -470,16 +517,28 @@ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
- 		}
- 	}
+@@ -423,6 +485,7 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t
  
+ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
+ 	mutex_lock(&registry->mutex);
 +	registry_impl_t *registry_impl = registry->impl;
- 	for (int i = 0; i < registry->agents_size; ++i) {
- 		juice_agent_t *agent = registry->agents[i];
- 		if (is_ready(agent)) {
- 			conn_impl_t *conn_impl = agent->conn_impl;
- 			if (conn_impl->next_timestamp <= current_timestamp()) {
-+				juice_state_t prev_state = agent->state;
-+				agent_stun_entry_t *prev_selected = atomic_load(&agent->selected_entry);
- 				if (agent_conn_update(agent, &conn_impl->next_timestamp) != 0) {
- 					JLOG_WARN("Agent update failed");
+ 
+ 	if (pfd->revents & POLLNVAL || pfd->revents & POLLERR) {
+ 		JLOG_ERROR("Error when polling socket");
+@@ -460,6 +523,8 @@ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
+ 				continue;
+ 			}
+ 
++			maybe_promote_selected(registry_impl, agent);
++
+ 			conn_impl->next_timestamp = current_timestamp();
+ 		}
+ 
+@@ -480,6 +545,7 @@ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
  					conn_impl->finished = true;
  					continue;
  				}
-+				agent_stun_entry_t *selected = atomic_load(&agent->selected_entry);
-+				if (is_ready(agent) && selected && !selected->relay_entry &&
-+				    (agent->state == JUICE_STATE_CONNECTED ||
-+				     agent->state == JUICE_STATE_COMPLETED) &&
-+				    (selected != prev_selected ||
-+				     (prev_state != JUICE_STATE_CONNECTED &&
-+				      prev_state != JUICE_STATE_COMPLETED))) {
-+					promote_map_entry(registry_impl, &selected->record, agent);
-+				}
++				maybe_promote_selected(registry_impl, agent);
  			}
  		}
  	}
-@@ -558,7 +617,9 @@ int conn_mux_init(juice_agent_t *agent, conn_registry_t *registry, udp_socket_co
+@@ -558,7 +624,9 @@ int conn_mux_init(juice_agent_t *agent, conn_registry_t *registry, udp_socket_co
  		return -1;
  	}
  
@@ -196,3 +207,20 @@ index b776f51..7813ac1 100644
  	agent->conn_impl = conn_impl;
  	return 0;
  }
+@@ -570,6 +638,16 @@ void conn_mux_cleanup(juice_agent_t *agent) {
+ 	mutex_lock(&registry->mutex);
+ 	registry_impl_t *registry_impl = registry->impl;
+ 	remove_map_entries(registry_impl, agent);
++	for (int i = 0; i < registry->agents_size; ++i) {
++		juice_agent_t *other = registry->agents[i];
++		if (other && other != agent && agent_is_connected(other)) {
++			agent_stun_entry_t *selected = atomic_load(&other->selected_entry);
++			if (selected && !selected->relay_entry &&
++			    promote_map_entry(registry_impl, &selected->record, other)) {
++				((conn_impl_t *)other->conn_impl)->promoted_selected = selected;
++			}
++		}
++	}
+ 	mutex_unlock(&registry->mutex);
+ 
+ 	conn_mux_interrupt(agent);
