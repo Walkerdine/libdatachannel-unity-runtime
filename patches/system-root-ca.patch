@@ -1,8 +1,34 @@
+diff --git a/include/rtc/rtc.h b/include/rtc/rtc.h
+index d3f3e4d..e62e92d 100644
+--- a/include/rtc/rtc.h
++++ b/include/rtc/rtc.h
+@@ -527,6 +527,7 @@ typedef struct {
+ 	int pingIntervalMs;         // in milliseconds, 0 means default, < 0 means disabled
+ 	int maxOutstandingPings;    // 0 means default, < 0 means disabled
+ 	int maxMessageSize;         // <= 0 means default
++	const char *caCertificatePemFile; // NULL for default; PEM file path or inline PEM content
+ } rtcWsConfiguration;
+ 
+ RTC_C_EXPORT int rtcCreateWebSocket(const char *url); // returns ws id
+diff --git a/src/capi.cpp b/src/capi.cpp
+index f3385b4..a4ea80a 100644
+--- a/src/capi.cpp
++++ b/src/capi.cpp
+@@ -1827,6 +1827,9 @@ int rtcCreateWebSocketEx(const char *url, const rtcWsConfiguration *config) {
+ 		if (config->maxMessageSize > 0)
+ 			c.maxMessageSize = size_t(config->maxMessageSize);
+ 
++		if (config->caCertificatePemFile && config->caCertificatePemFile[0] != '\0')
++			c.caCertificatePemFile.emplace(config->caCertificatePemFile);
++
+ 		auto webSocket = std::make_shared<WebSocket>(std::move(c));
+ 		webSocket->open(url);
+ 		return emplaceWebSocket(webSocket);
 diff --git a/src/impl/verifiedtlstransport.cpp b/src/impl/verifiedtlstransport.cpp
-index b52d859..9c4e72a 100644
+index cc09817..32266f5 100644
 --- a/src/impl/verifiedtlstransport.cpp
 +++ b/src/impl/verifiedtlstransport.cpp
-@@ -9,12 +9,237 @@
+@@ -9,12 +9,336 @@
  #include "verifiedtlstransport.hpp"
  #include "common.hpp"
  
@@ -39,6 +65,17 @@ index b52d859..9c4e72a 100644
 +#undef PKCS7_SIGNER_INFO
 +#endif
 +#endif
++#elif defined(__APPLE__) && !USE_GNUTLS && !USE_MBEDTLS
++#include <TargetConditionals.h>
++#if defined(TARGET_OS_OSX) && TARGET_OS_OSX
++#define DC_UNITY_MACOS_ROOT_CA 1
++#include <cstdlib>
++#include <unistd.h>
++#endif
++#elif defined(__linux__) && !defined(__ANDROID__) && !USE_GNUTLS && !USE_MBEDTLS
++#define DC_UNITY_LINUX_ROOT_CA 1
++#include <cstdlib>
++#include <unistd.h>
 +#endif
 +
  #if RTC_ENABLE_WEBSOCKET
@@ -235,12 +272,100 @@ index b52d859..9c4e72a 100644
 +}
 +
 +} // namespace
++#elif defined(DC_UNITY_MACOS_ROOT_CA)
++namespace {
++
++static bool isReadableFile(const char *path) {
++	return path && path[0] != '\0' && access(path, R_OK) == 0;
++}
++
++static bool isReadableDir(const char *path) {
++	return path && path[0] != '\0' && access(path, R_OK | X_OK) == 0;
++}
++
++static void loadMacOsRootCertificates(SSL_CTX *ctx) {
++	if (!ctx)
++		return;
++	// Respect explicit user overrides already honored by SSL_CTX_set_default_verify_paths().
++	if (isReadableFile(std::getenv("SSL_CERT_FILE")) || isReadableDir(std::getenv("SSL_CERT_DIR")))
++		return;
++	// If OpenSSL's compiled-in default cert file is already readable, no fallback needed.
++	if (isReadableFile(X509_get_default_cert_file()))
++		return;
++
++	static const char *const kMacOsCaFiles[] = {
++	    "/etc/ssl/cert.pem",
++	    "/private/etc/ssl/cert.pem",
++	};
++	for (const char *caFile : kMacOsCaFiles) {
++		if (!isReadableFile(caFile))
++			continue;
++		ERR_set_mark();
++		if (SSL_CTX_load_verify_locations(ctx, caFile, nullptr) == 1) {
++			ERR_clear_last_mark();
++			PLOG_DEBUG << "Loaded macOS root CA bundle from " << caFile;
++			return;
++		}
++		ERR_pop_to_mark();
++	}
++}
++
++} // namespace
++#elif defined(DC_UNITY_LINUX_ROOT_CA)
++namespace {
++
++static bool isReadableFile(const char *path) {
++	return path && path[0] != '\0' && access(path, R_OK) == 0;
++}
++
++static bool isReadableDir(const char *path) {
++	return path && path[0] != '\0' && access(path, R_OK | X_OK) == 0;
++}
++
++static void loadLinuxRootCertificates(SSL_CTX *ctx) {
++	if (!ctx)
++		return;
++	// Respect explicit user overrides already honored by SSL_CTX_set_default_verify_paths().
++	if (isReadableFile(std::getenv("SSL_CERT_FILE")) || isReadableDir(std::getenv("SSL_CERT_DIR")))
++		return;
++
++	static const char *const kLinuxCaFiles[] = {
++	    "/etc/ssl/certs/ca-certificates.crt",
++	    "/etc/pki/tls/certs/ca-bundle.crt",
++	    "/etc/ssl/ca-bundle.pem",
++	    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
++	    "/etc/ssl/cert.pem",
++	};
++
++	const char *foundFile = nullptr;
++	for (const char *caFile : kLinuxCaFiles) {
++		if (isReadableFile(caFile)) {
++			foundFile = caFile;
++			break;
++		}
++	}
++	const char *foundDir = isReadableDir("/etc/ssl/certs") ? "/etc/ssl/certs" : nullptr;
++	if (!foundFile && !foundDir)
++		return;
++
++	ERR_set_mark();
++	if (SSL_CTX_load_verify_locations(ctx, foundFile, foundDir) == 1) {
++		ERR_clear_last_mark();
++		PLOG_DEBUG << "Loaded Linux root CA trust store (file="
++		           << (foundFile ? foundFile : "none")
++		           << ", dir=" << (foundDir ? foundDir : "none") << ")";
++	} else {
++		ERR_pop_to_mark();
++	}
++}
++
++} // namespace
 +#endif
 +
  VerifiedTlsTransport::VerifiedTlsTransport(
      variant<shared_ptr<TcpTransport>, shared_ptr<HttpProxyTransport>> lower, string host,
      certificate_ptr certificate, state_callback callback, [[maybe_unused]] optional<string> cacert)
-@@ -60,6 +285,11 @@ VerifiedTlsTransport::VerifiedTlsTransport(
+@@ -60,6 +384,19 @@ VerifiedTlsTransport::VerifiedTlsTransport(
  			}
  		}
  	}
@@ -248,12 +373,20 @@ index b52d859..9c4e72a 100644
 +	else {
 +		loadWindowsRootCertificates(mCtx);
 +	}
++#elif defined(DC_UNITY_MACOS_ROOT_CA)
++	else {
++		loadMacOsRootCertificates(mCtx);
++	}
++#elif defined(DC_UNITY_LINUX_ROOT_CA)
++	else {
++		loadLinuxRootCertificates(mCtx);
++	}
 +#endif
  	SSL_set_verify(mSsl, SSL_VERIFY_PEER, NULL);
  	SSL_set_verify_depth(mSsl, 4);
  #endif
 diff --git a/src/impl/websocket.cpp b/src/impl/websocket.cpp
-index 18c3e04..8b3a5f2 100644
+index c0cffa9..32deedc 100644
 --- a/src/impl/websocket.cpp
 +++ b/src/impl/websocket.cpp
 @@ -26,6 +26,12 @@
@@ -269,7 +402,7 @@ index 18c3e04..8b3a5f2 100644
  #endif
  
  namespace rtc::impl {
-@@ -383,9 +389,11 @@ shared_ptr<TlsTransport> WebSocket::initTlsTransport() {
+@@ -385,9 +391,11 @@ shared_ptr<TlsTransport> WebSocket::initTlsTransport() {
  
  		bool verify = tlsHost.has_value() && !config.disableTlsVerification;
  
@@ -284,28 +417,3 @@ index 18c3e04..8b3a5f2 100644
  		}
  #endif
  
-diff --git a/include/rtc/rtc.h b/include/rtc/rtc.h
---- a/include/rtc/rtc.h
-+++ b/include/rtc/rtc.h
-@@ -527,6 +527,7 @@ typedef struct {
- 	int pingIntervalMs;         // in milliseconds, 0 means default, < 0 means disabled
- 	int maxOutstandingPings;    // 0 means default, < 0 means disabled
- 	int maxMessageSize;         // <= 0 means default
-+	const char *caCertificatePemFile; // NULL for default; PEM file path or inline PEM content
- } rtcWsConfiguration;
- 
- RTC_C_EXPORT int rtcCreateWebSocket(const char *url); // returns ws id
-diff --git a/src/capi.cpp b/src/capi.cpp
---- a/src/capi.cpp
-+++ b/src/capi.cpp
-@@ -1827,6 +1827,9 @@ int rtcCreateWebSocketEx(const char *url, const rtcWsConfiguration *config) {
- 		if (config->maxMessageSize > 0)
- 			c.maxMessageSize = size_t(config->maxMessageSize);
- 
-+		if (config->caCertificatePemFile && config->caCertificatePemFile[0] != '\0')
-+			c.caCertificatePemFile.emplace(config->caCertificatePemFile);
-+
- 		auto webSocket = std::make_shared<WebSocket>(std::move(c));
- 		webSocket->open(url);
- 		return emplaceWebSocket(webSocket);
-

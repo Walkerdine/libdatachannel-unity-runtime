@@ -108,7 +108,7 @@ jobs:
               Write-Host "Applied patch $PatchRel -> $RepoDir."
             }
           }
-          foreach ($p in @('patches/windows-root-ca.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch')) {
+          foreach ($p in @('patches/system-root-ca.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch')) {
             Apply-PatchIdempotent 'deps/libdatachannel' $p
           }
           if (-not (Test-Path 'deps/libdatachannel/deps/libjuice/src/conn_mux.c')) {
@@ -293,7 +293,7 @@ jobs:
               Write-Host "Applied patch $PatchRel -> $RepoDir."
             }
           }
-          foreach ($p in @('patches/windows-root-ca.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch')) {
+          foreach ($p in @('patches/system-root-ca.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch')) {
             Apply-PatchIdempotent 'deps/libdatachannel' $p
           }
           if (-not (Test-Path 'deps/libdatachannel/deps/libjuice/src/conn_mux.c')) {
@@ -464,7 +464,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/windows-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
+          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
@@ -488,7 +488,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/openssl-linux-arm64
-          key: openssl-${{ env.OPENSSL_VERSION }}-linux-arm64-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-linux-arm64-v3-${{ hashFiles('.github/workflows/build-runtime.yml') }}
 
       - name: Build static OpenSSL for Linux ARM64
         if: ${{ matrix.cross && steps.cache-openssl-linux-arm64.outputs.cache-hit != 'true' }}
@@ -506,7 +506,7 @@ jobs:
 
           CROSS_COMPILE=aarch64-linux-gnu- ./Configure linux-aarch64 \
             no-shared no-tests no-apps no-docs -fPIC \
-            --prefix="$OUT" --libdir=lib
+            --prefix="$OUT" --openssldir=/etc/ssl --libdir=lib
           make -j"$(nproc)" build_libs
           make install_dev
 
@@ -628,7 +628,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/windows-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
+          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
@@ -646,7 +646,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/openssl-macos-universal
-          key: openssl-${{ env.OPENSSL_VERSION }}-macos-universal-sdk${{ steps.macos-sdk.outputs.sdk_ver }}-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-macos-universal-sdk${{ steps.macos-sdk.outputs.sdk_ver }}-v3-${{ hashFiles('.github/workflows/build-runtime.yml') }}
 
       - name: Build Universal static OpenSSL (arm64 + x86_64)
         if: steps.cache-openssl-macos.outputs.cache-hit != 'true'
@@ -668,7 +668,7 @@ jobs:
             rm -rf "src-${ARCH}"
             cp -R "openssl-${OPENSSL_VERSION}" "src-${ARCH}"
             pushd "src-${ARCH}"
-            ./Configure "$TARGET" no-shared no-tests no-apps no-docs -mmacosx-version-min=11.0 --prefix="$WORK/install-${ARCH}"
+            ./Configure "$TARGET" no-shared no-tests no-apps no-docs -mmacosx-version-min=11.0 --prefix="$WORK/install-${ARCH}" --openssldir=/private/etc/ssl
             make -j"$NCPU" build_libs
             make install_dev
             popd
@@ -701,6 +701,8 @@ jobs:
           DYLIB="build-macos/artifacts/libdatachannel.dylib"
           test -f "$DYLIB"
           strip -x "$DYLIB"
+          codesign --force --sign - "$DYLIB"
+          codesign --verify --verbose "$DYLIB"
 
           echo "=== lipo -info ==="
           lipo -info "$DYLIB"
@@ -807,7 +809,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/windows-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
+          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
@@ -991,7 +993,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/windows-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
+          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
