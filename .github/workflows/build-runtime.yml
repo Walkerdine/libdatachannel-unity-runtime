@@ -508,14 +508,47 @@ jobs:
       - name: Install build dependencies (x86_64)
         if: ${{ !matrix.cross }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          PKGS=(libssl-dev)
+          command -v ninja >/dev/null 2>&1 || PKGS+=(ninja-build)
+          command -v cmake >/dev/null 2>&1 || PKGS+=(cmake)
+          command -v g++ >/dev/null 2>&1 || PKGS+=(build-essential)
+          if ! (sudo apt-get "${APT_OPTS[@]}" update && sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${PKGS[@]}"); then
+            echo "Default Ubuntu mirror stalled or failed; falling back to archive.ubuntu.com..."
+            if [ -f /etc/apt/apt-mirrors.txt ]; then
+              sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
+            fi
+            if [ -f /etc/apt/sources.list ]; then
+              sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list
+            fi
+            sudo apt-get "${APT_OPTS[@]}" update
+            sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${PKGS[@]}"
+          fi
 
       - name: Install cross-compile dependencies (ARM64)
         if: ${{ matrix.cross }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build perl make gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          PKGS=(gcc-aarch64-linux-gnu g++-aarch64-linux-gnu)
+          command -v ninja >/dev/null 2>&1 || PKGS+=(ninja-build)
+          command -v cmake >/dev/null 2>&1 || PKGS+=(cmake)
+          command -v make >/dev/null 2>&1 || PKGS+=(make)
+          command -v perl >/dev/null 2>&1 || PKGS+=(perl)
+          if ! (sudo apt-get "${APT_OPTS[@]}" update && sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${PKGS[@]}"); then
+            echo "Default Ubuntu mirror stalled or failed; falling back to archive.ubuntu.com..."
+            if [ -f /etc/apt/apt-mirrors.txt ]; then
+              sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
+            fi
+            if [ -f /etc/apt/sources.list ]; then
+              sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list
+            fi
+            sudo apt-get "${APT_OPTS[@]}" update
+            sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${PKGS[@]}"
+          fi
 
       - name: Cache static OpenSSL for Linux ARM64
         if: ${{ matrix.cross }}
@@ -523,7 +556,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/openssl-linux-arm64
-          key: openssl-${{ env.OPENSSL_VERSION }}-linux-arm64-v3-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-linux-arm64-pic-etcssl-v1
 
       - name: Build static OpenSSL for Linux ARM64
         if: ${{ matrix.cross && steps.cache-openssl-linux-arm64.outputs.cache-hit != 'true' }}
@@ -670,7 +703,10 @@ jobs:
           apply_patch deps/libdatachannel/deps/libjuice patches/libjuice-mux-restart.patch
 
       - name: Install ninja
-        run: brew install ninja
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ninja
+          fi
 
       - name: Resolve macOS SDK version
         id: macos-sdk
@@ -681,7 +717,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/openssl-macos-universal
-          key: openssl-${{ env.OPENSSL_VERSION }}-macos-universal-sdk${{ steps.macos-sdk.outputs.sdk_ver }}-v3-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-macos-universal-min11-privateetcssl-sdk${{ steps.macos-sdk.outputs.sdk_ver }}-v1
 
       - name: Build Universal static OpenSSL (arm64 + x86_64)
         if: steps.cache-openssl-macos.outputs.cache-hit != 'true'
@@ -851,7 +887,10 @@ jobs:
           apply_patch deps/libdatachannel/deps/libjuice patches/libjuice-mux-restart.patch
 
       - name: Install ninja
-        run: brew install ninja
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ninja
+          fi
 
       - name: Resolve Apple SDK version
         id: apple-sdk
@@ -862,7 +901,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/openssl-${{ matrix.slug }}-arm64
-          key: openssl-${{ env.OPENSSL_VERSION }}-${{ matrix.slug }}-arm64-sdk${{ steps.apple-sdk.outputs.sdk_ver }}-v2-${{ hashFiles('cmake/openssl/*.conf', '.github/workflows/build-runtime.yml') }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-${{ matrix.slug }}-arm64-min${{ matrix.deployment_target }}-sdk${{ steps.apple-sdk.outputs.sdk_ver }}-v1-${{ hashFiles('cmake/openssl/*.conf') }}
 
       - name: Build static OpenSSL for ${{ matrix.platform }} arm64
         if: steps.cache-openssl-apple.outputs.cache-hit != 'true'
@@ -1036,8 +1075,27 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build perl make
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          PKGS=()
+          command -v ninja >/dev/null 2>&1 || PKGS+=(ninja-build)
+          command -v cmake >/dev/null 2>&1 || PKGS+=(cmake)
+          command -v make >/dev/null 2>&1 || PKGS+=(make)
+          command -v perl >/dev/null 2>&1 || PKGS+=(perl)
+          if [ "${#PKGS[@]}" -gt 0 ]; then
+            if ! (sudo apt-get "${APT_OPTS[@]}" update && sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${PKGS[@]}"); then
+              echo "Default Ubuntu mirror stalled or failed; falling back to archive.ubuntu.com..."
+              if [ -f /etc/apt/apt-mirrors.txt ]; then
+                sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
+              fi
+              if [ -f /etc/apt/sources.list ]; then
+                sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list
+              fi
+              sudo apt-get "${APT_OPTS[@]}" update
+              sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${PKGS[@]}"
+            fi
+          fi
 
       - name: Resolve Android NDK path
         id: android-ndk
@@ -1056,7 +1114,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/openssl-android-${{ matrix.abi }}
-          key: openssl-${{ env.OPENSSL_VERSION }}-android-${{ matrix.abi }}-api${{ env.ANDROID_API_LEVEL }}-ndk${{ steps.android-ndk.outputs.ndk_ver }}-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-android-${{ matrix.abi }}-api${{ env.ANDROID_API_LEVEL }}-ndk${{ steps.android-ndk.outputs.ndk_ver }}-v1
 
       - name: Build static OpenSSL for Android ${{ matrix.abi }}
         if: steps.cache-openssl-android.outputs.cache-hit != 'true'
