@@ -274,7 +274,7 @@ jobs:
             git clone --depth 1 --branch $tag --recurse-submodules --shallow-submodules https://github.com/paullouisageneau/libdatachannel.git deps/libdatachannel
           }
 
-      - name: Apply libdatachannel & libjuice patches (desktop-guarded for UWP safety)
+      - name: Apply libdatachannel & libjuice patches (WACK-safe UWP OS TLS trust)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -383,7 +383,7 @@ jobs:
           $deps | Write-Host
 
           # UWP DLLs must use dynamic UWP CRT (*_app.dll) and must not link desktop-only DLLs, desktop CRT, or dynamic OpenSSL.
-          # Note: WindowsApp.lib legally forwards UWP-approved CryptoAPI calls (used by OpenSSL 3) to CRYPT32.dll.
+          # Note: WindowsApp.lib legally forwards UWP-approved CryptoAPI calls (used by OpenSSL 3 and our Windows/UWP TLS chain verifier) to CRYPT32.dll.
           $forbidden = @('libssl', 'libcrypto', 'user32.dll', 'kernel32.dll', 'advapi32.dll', 'vcruntime140.dll', 'msvcp140.dll')
           $joined = ($deps -join "`n").ToLowerInvariant()
           foreach ($bad in $forbidden) {
@@ -392,7 +392,42 @@ jobs:
             }
           }
 
+          $imports = (& dumpbin /imports $dll) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin /imports failed." }
+          foreach ($reqImport in @('CertGetCertificateChain', 'CertVerifyCertificateChainPolicy')) {
+            if ($imports -notmatch "\b$([regex]::Escape($reqImport))\b") {
+              throw "Expected WACK-approved OS TLS trust import '$reqImport' not found in UWP datachannel.dll"
+            }
+          }
+          # Note: static OpenSSL 3.2+ (vcpkg x64/arm64/x86-uwp-static-md) compiles winstore_store.c, which may
+          # import CertOpenSystemStoreW via WindowsApp.lib (WINAPI_PARTITION_APP). Assert forbidden desktop-only
+          # imports are absent from datachannel.dll and verify our own verifiedtlstransport*.obj never calls CertOpenSystemStore*.
+          foreach ($badImport in @('CertOpenSystemStoreA', 'CryptDecodeObjectEx', 'LocalFree', 'LoadLibraryA', 'LoadLibraryW')) {
+            if ($imports -match "\b$([regex]::Escape($badImport))\b") {
+              throw "Forbidden desktop-only import '$badImport' found in UWP datachannel.dll"
+            }
+          }
+          $vtObjs = @(Get-ChildItem -Path "build-uwp-${{ matrix.arch }}" -Recurse -Filter "verifiedtlstransport*.obj")
+          if ($vtObjs.Count -eq 0) {
+            throw "Expected verifiedtlstransport*.obj under build-uwp-${{ matrix.arch }} for UWP WACK symbol audit"
+          }
+          foreach ($vtObj in $vtObjs) {
+            $vtSyms = (& dumpbin /symbols $vtObj.FullName) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin /symbols failed on $($vtObj.FullName)." }
+            foreach ($reqVt in @('CertGetCertificateChain', 'CertVerifyCertificateChainPolicy')) {
+              if ($vtSyms -notmatch [regex]::Escape($reqVt)) {
+                throw "Expected symbol '$reqVt' missing from $($vtObj.FullName) in UWP build"
+              }
+            }
+            foreach ($badVt in @('CertOpenSystemStore', 'CryptDecodeObjectEx', 'LocalFree', 'LoadLibraryA', 'LoadLibraryW')) {
+              if ($vtSyms -match [regex]::Escape($badVt)) {
+                throw "Unexpected symbol '$badVt' referenced by $($vtObj.FullName) in UWP build"
+              }
+            }
+          }
+
           $exports = (& dumpbin /exports $dll) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin /exports failed." }
           foreach ($sym in @('rtcCreatePeerConnection', 'rtcGetPeerConnectionStats', 'rtcCreateWebSocketEx')) {
             if ($exports -notmatch $sym) {
               throw "Expected C API export $sym not found in UWP datachannel.dll"

@@ -1,5 +1,5 @@
 diff --git a/include/rtc/rtc.h b/include/rtc/rtc.h
-index d3f3e4d..e62e92d 100644
+index d3f3e4db..e62e92da 100644
 --- a/include/rtc/rtc.h
 +++ b/include/rtc/rtc.h
 @@ -527,6 +527,7 @@ typedef struct {
@@ -11,7 +11,7 @@ index d3f3e4d..e62e92d 100644
  
  RTC_C_EXPORT int rtcCreateWebSocket(const char *url); // returns ws id
 diff --git a/src/capi.cpp b/src/capi.cpp
-index f3385b4..a4ea80a 100644
+index f3385b47..a4ea80a0 100644
 --- a/src/capi.cpp
 +++ b/src/capi.cpp
 @@ -1827,6 +1827,9 @@ int rtcCreateWebSocketEx(const char *url, const rtcWsConfiguration *config) {
@@ -25,33 +25,30 @@ index f3385b4..a4ea80a 100644
  		webSocket->open(url);
  		return emplaceWebSocket(webSocket);
 diff --git a/src/impl/verifiedtlstransport.cpp b/src/impl/verifiedtlstransport.cpp
-index cc09817..32266f5 100644
+index cc098174..3802bf1b 100644
 --- a/src/impl/verifiedtlstransport.cpp
 +++ b/src/impl/verifiedtlstransport.cpp
-@@ -9,12 +9,336 @@
+@@ -6,15 +6,425 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+  */
+ 
++#if defined(_WIN32) && !defined(CERT_CHAIN_PARA_HAS_EXTRA_FIELDS)
++#define CERT_CHAIN_PARA_HAS_EXTRA_FIELDS
++#endif
++
  #include "verifiedtlstransport.hpp"
  #include "common.hpp"
  
-+#ifdef _WIN32
-+#include <winapifamily.h>
-+#ifndef WINAPI_FAMILY_PARTITION
-+#define DC_UNITY_IS_WIN_DESKTOP 1
-+#elif WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
-+#define DC_UNITY_IS_WIN_DESKTOP 1
-+#else
-+#define DC_UNITY_IS_WIN_DESKTOP 0
-+#endif
-+#if !USE_GNUTLS && !USE_MBEDTLS && DC_UNITY_IS_WIN_DESKTOP
++#if defined(_WIN32) && !USE_GNUTLS && !USE_MBEDTLS
 +#define DC_UNITY_WIN32_ROOT_CA 1
++#include <openssl/x509v3.h>
 +#include <climits>
-+#include <cstring>
++#include <ios>
 +#include <memory>
-+#include <mutex>
-+#include <vector>
++#include <string>
++#include <stringapiset.h>
 +#include <wincrypt.h>
-+#ifndef CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID
-+#define CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID 122
-+#endif
++#include <winerror.h>
 +#ifdef X509_NAME
 +#undef X509_NAME
 +#endif
@@ -63,7 +60,6 @@ index cc09817..32266f5 100644
 +#endif
 +#ifdef PKCS7_SIGNER_INFO
 +#undef PKCS7_SIGNER_INFO
-+#endif
 +#endif
 +#elif defined(__APPLE__) && !USE_GNUTLS && !USE_MBEDTLS
 +#include <TargetConditionals.h>
@@ -103,171 +99,264 @@ index cc09817..32266f5 100644
 +};
 +using UniqueCertContext = std::unique_ptr<const CERT_CONTEXT, CertContextDeleter>;
 +
-+struct LocalMemDeleter {
-+	void operator()(void *ptr) const noexcept {
-+		if (ptr)
-+			LocalFree(ptr);
++struct CertChainDeleter {
++	void operator()(const CERT_CHAIN_CONTEXT *chain) const noexcept {
++		if (chain)
++			CertFreeCertificateChain(chain);
 +	}
 +};
-+using UniqueLocalMem = std::unique_ptr<void, LocalMemDeleter>;
++using UniqueCertChain = std::unique_ptr<const CERT_CHAIN_CONTEXT, CertChainDeleter>;
 +
-+static bool isDisallowedForTlsServerAuth(PCCERT_CONTEXT pCert, HCERTSTORE hDisallowedUser, HCERTSTORE hDisallowedMachine) {
-+	if (hDisallowedUser) {
-+		UniqueCertContext match(CertFindCertificateInStore(
-+		    hDisallowedUser, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, pCert, nullptr));
-+		if (match)
-+			return true;
++struct OpenSslBufDeleter {
++	void operator()(unsigned char *ptr) const noexcept {
++		if (ptr)
++			OPENSSL_free(ptr);
 +	}
-+	if (hDisallowedMachine) {
-+		UniqueCertContext match(CertFindCertificateInStore(
-+		    hDisallowedMachine, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, pCert, nullptr));
-+		if (match)
-+			return true;
++};
++using UniqueOpenSslBuf = std::unique_ptr<unsigned char, OpenSslBufDeleter>;
++
++static UniqueOpenSslBuf encodeX509Der(X509 *cert, int &outLen) noexcept {
++	outLen = 0;
++	if (!cert)
++		return nullptr;
++
++	ERR_set_mark();
++	unsigned char *der = nullptr;
++	int len = i2d_X509(cert, &der);
++	if (len <= 0 || !der) {
++		if (der)
++			OPENSSL_free(der);
++		ERR_pop_to_mark();
++		return nullptr;
 +	}
++	ERR_clear_last_mark();
++	outLen = len;
++	return UniqueOpenSslBuf(der);
++}
 +
-+	DWORD propSize = 0;
-+	if (CertGetCertificateContextProperty(pCert, CERT_DISALLOWED_FILETIME_PROP_ID, nullptr, &propSize))
-+		return true;
++static std::string normalizeHostForTls(const optional<string> *optHost) {
++	if (!optHost || !optHost->has_value())
++		return {};
 +
-+	DWORD disEkuSize = 0;
-+	if (CertGetCertificateContextProperty(pCert, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID, nullptr, &disEkuSize) &&
-+	    disEkuSize > 0) {
-+		std::vector<BYTE> disEkuDer(disEkuSize);
-+		if (CertGetCertificateContextProperty(pCert, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID,
-+		                                      disEkuDer.data(), &disEkuSize)) {
-+			void *decodedRaw = nullptr;
-+			DWORD decodedSize = 0;
-+			if (CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE,
-+			                        disEkuDer.data(), disEkuSize, CRYPT_DECODE_ALLOC_FLAG,
-+			                        nullptr, &decodedRaw, &decodedSize) &&
-+			    decodedRaw) {
-+				UniqueLocalMem decodedGuard(decodedRaw);
-+				if (decodedSize >= sizeof(CERT_ENHKEY_USAGE)) {
-+					auto *pDisEku = static_cast<PCERT_ENHKEY_USAGE>(decodedRaw);
-+					for (DWORD i = 0; i < pDisEku->cUsageIdentifier; ++i) {
-+						const char *oid = pDisEku->rgpszUsageIdentifier[i];
-+						if (oid && (std::strcmp(oid, szOID_PKIX_KP_SERVER_AUTH) == 0 ||
-+						            std::strcmp(oid, szOID_ANY_ENHANCED_KEY_USAGE) == 0)) {
-+							return true;
-+						}
-+					}
++	std::string host = **optHost;
++	if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
++		host = host.substr(1, host.size() - 2);
++	}
++	// Strip an IPv6 RFC 4007/6874 zone identifier only when host is an IPv6 literal
++	// (at least two ':' characters, with '%' strictly after the last ':').
++	const auto firstColon = host.find(':');
++	if (firstColon != std::string::npos && host.find(':', firstColon + 1) != std::string::npos) {
++		const auto lastColon = host.rfind(':');
++		const auto pct = host.find('%');
++		if (pct != std::string::npos && pct > lastColon) {
++			host.resize(pct);
++		}
++	}
++	return host;
++}
++
++static int mapWindowsCertPolicyError(DWORD dwError) noexcept {
++	switch (static_cast<HRESULT>(dwError)) {
++	case CERT_E_EXPIRED:
++	case CERT_E_VALIDITYPERIODNESTING:
++		return X509_V_ERR_CERT_HAS_EXPIRED;
++	case CERT_E_REVOKED:
++	case CRYPT_E_REVOKED:
++		return X509_V_ERR_CERT_REVOKED;
++	case CERT_E_UNTRUSTEDROOT:
++	case CERT_E_UNTRUSTEDTESTROOT:
++	case TRUST_E_EXPLICIT_DISTRUST:
++		return X509_V_ERR_CERT_UNTRUSTED;
++	case CERT_E_CHAINING:
++		return X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;
++	case CERT_E_CN_NO_MATCH:
++	case CERT_E_INVALID_NAME:
++		return X509_V_ERR_HOSTNAME_MISMATCH;
++	case CERT_E_WRONG_USAGE:
++	case CERT_E_PURPOSE:
++		return X509_V_ERR_INVALID_PURPOSE;
++	case TRUST_E_BASIC_CONSTRAINTS:
++		return X509_V_ERR_INVALID_CA;
++	case TRUST_E_CERT_SIGNATURE:
++		return X509_V_ERR_CERT_SIGNATURE_FAILURE;
++	case CERT_E_CRITICAL:
++		return X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION;
++	default:
++		return X509_V_ERR_APPLICATION_VERIFICATION;
++	}
++}
++
++static int windowsCertVerifyCallback(X509_STORE_CTX *storeCtx, void *arg) {
++	if (!storeCtx)
++		return 0;
++
++	try {
++		X509 *leaf = X509_STORE_CTX_get0_cert(storeCtx);
++		if (!leaf) {
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT);
++			return 0;
++		}
++
++		int leafDerLen = 0;
++		UniqueOpenSslBuf leafDer = encodeX509Der(leaf, leafDerLen);
++		if (!leafDer || leafDerLen <= 0) {
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY);
++			return 0;
++		}
++
++		UniqueCertContext pLeaf(CertCreateCertificateContext(
++		    X509_ASN_ENCODING, leafDer.get(), static_cast<DWORD>(leafDerLen)));
++		if (!pLeaf) {
++			PLOG_WARNING << "CertCreateCertificateContext failed: " << GetLastError();
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_OUT_OF_MEM);
++			return 0;
++		}
++
++		UniqueCertStore hMemStore(CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr));
++		if (!hMemStore) {
++			PLOG_WARNING << "CertOpenStore(CERT_STORE_PROV_MEMORY) failed: " << GetLastError();
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_OUT_OF_MEM);
++			return 0;
++		}
++
++		STACK_OF(X509) *untrusted = X509_STORE_CTX_get0_untrusted(storeCtx);
++		if (untrusted) {
++			const int count = sk_X509_num(untrusted);
++			for (int i = 0; i < count; ++i) {
++				X509 *cert = sk_X509_value(untrusted, i);
++				if (!cert || cert == leaf)
++					continue;
++				int derLen = 0;
++				UniqueOpenSslBuf der = encodeX509Der(cert, derLen);
++				if (!der || derLen <= 0)
++					continue;
++				if (!CertAddEncodedCertificateToStore(
++				        static_cast<HCERTSTORE>(hMemStore.get()), X509_ASN_ENCODING,
++				        der.get(), static_cast<DWORD>(derLen), CERT_STORE_ADD_ALWAYS, nullptr)) {
++					PLOG_DEBUG << "CertAddEncodedCertificateToStore skipped intermediate #" << i
++					           << " (err=" << GetLastError() << ")";
 +				}
 +			}
 +		}
-+	}
 +
-+	return false;
-+}
++		LPSTR serverAuthOid = const_cast<LPSTR>(szOID_PKIX_KP_SERVER_AUTH);
++		CERT_CHAIN_PARA chainPara = {};
++		chainPara.cbSize = sizeof(chainPara);
++		chainPara.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
++		chainPara.RequestedUsage.Usage.cUsageIdentifier = 1;
++		chainPara.RequestedUsage.Usage.rgpszUsageIdentifier = &serverAuthOid;
++		chainPara.dwUrlRetrievalTimeout = 5000;
 +
-+static bool isWindowsCertTrustedForTlsServerAuth(PCCERT_CONTEXT pCert, HCERTSTORE hDisallowedUser, HCERTSTORE hDisallowedMachine) {
-+	if (!pCert->pCertInfo || CertVerifyTimeValidity(nullptr, pCert->pCertInfo) != 0)
-+		return false;
++		constexpr DWORD kChainFlags = CERT_CHAIN_CACHE_END_CERT |
++		                              CERT_CHAIN_REVOCATION_CHECK_END_CERT |
++		                              CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT;
 +
-+	if (isDisallowedForTlsServerAuth(pCert, hDisallowedUser, hDisallowedMachine))
-+		return false;
-+
-+	// Check Windows Enhanced Key Usage (EKU) properties + extensions.
-+	SetLastError(ERROR_SUCCESS);
-+	DWORD ekuSize = 0;
-+	if (!CertGetEnhancedKeyUsage(pCert, 0, nullptr, &ekuSize)) {
-+		return GetLastError() == CRYPT_E_NOT_FOUND;
-+	}
-+	if (ekuSize < sizeof(CERT_ENHKEY_USAGE))
-+		return false;
-+
-+	std::vector<BYTE> ekuBuf(ekuSize);
-+	auto *pEku = reinterpret_cast<PCERT_ENHKEY_USAGE>(ekuBuf.data());
-+	SetLastError(ERROR_SUCCESS);
-+	if (!CertGetEnhancedKeyUsage(pCert, 0, pEku, &ekuSize))
-+		return false;
-+
-+	// Per MSDN: cUsageIdentifier == 0 with GetLastError() == CRYPT_E_NOT_FOUND means valid for all uses;
-+	// otherwise cUsageIdentifier == 0 means the certificate is explicitly disabled for all uses.
-+	if (pEku->cUsageIdentifier == 0)
-+		return GetLastError() == CRYPT_E_NOT_FOUND;
-+
-+	for (DWORD i = 0; i < pEku->cUsageIdentifier; ++i) {
-+		const char *oid = pEku->rgpszUsageIdentifier[i];
-+		if (oid && (std::strcmp(oid, szOID_PKIX_KP_SERVER_AUTH) == 0 ||
-+		            std::strcmp(oid, szOID_ANY_ENHANCED_KEY_USAGE) == 0)) {
-+			return true;
++		PCCERT_CHAIN_CONTEXT rawChain = nullptr;
++		if (!CertGetCertificateChain(nullptr, pLeaf.get(), nullptr,
++		                             static_cast<HCERTSTORE>(hMemStore.get()), &chainPara,
++		                             kChainFlags, nullptr, &rawChain) ||
++		    !rawChain) {
++			PLOG_WARNING << "CertGetCertificateChain failed: " << GetLastError();
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
++			return 0;
 +		}
-+	}
-+	return false;
-+}
++		UniqueCertChain pChain(rawChain);
 +
-+static const std::vector<std::shared_ptr<X509>> &getCachedWindowsRootCertificates() {
-+	static std::once_flag once;
-+	static std::vector<std::shared_ptr<X509>> cachedRoots;
-+
-+	std::call_once(once, []() {
-+		constexpr DWORD kStoreFlags = CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG;
-+		UniqueCertStore hStore(CertOpenStore(
-+		    CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | kStoreFlags, L"ROOT"));
-+		if (!hStore) {
-+			hStore.reset(CertOpenStore(
-+			    CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE | kStoreFlags, L"ROOT"));
-+		}
-+		if (!hStore) {
-+			PLOG_WARNING << "Failed to open Windows ROOT certificate store (CURRENT_USER and LOCAL_MACHINE)";
-+			return;
++		const auto *optHost = static_cast<const optional<string> *>(arg);
++		const bool hadNonEmptyRawHost = optHost && optHost->has_value() && !(*optHost)->empty();
++		const std::string host = normalizeHostForTls(optHost);
++		if (hadNonEmptyRawHost && host.empty()) {
++			PLOG_WARNING << "Rejecting malformed empty TLS hostname after normalization";
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_HOSTNAME_MISMATCH);
++			return 0;
 +		}
 +
-+		UniqueCertStore hDisallowedUser(CertOpenStore(
-+		    CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | kStoreFlags, L"Disallowed"));
-+		UniqueCertStore hDisallowedMachine(CertOpenStore(
-+		    CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE | kStoreFlags, L"Disallowed"));
-+
-+		UniqueCertContext pCert;
-+		while (true) {
-+			PCCERT_CONTEXT next = CertEnumCertificatesInStore(
-+			    static_cast<HCERTSTORE>(hStore.get()), pCert.release());
-+			pCert.reset(next);
-+			if (!pCert)
-+				break;
-+
-+			if (!(pCert->dwCertEncodingType & X509_ASN_ENCODING))
-+				continue;
-+			if (!pCert->pbCertEncoded || pCert->cbCertEncoded == 0 ||
-+			    pCert->cbCertEncoded > static_cast<DWORD>(LONG_MAX))
-+				continue;
-+			if (!isWindowsCertTrustedForTlsServerAuth(
-+			        pCert.get(),
-+			        static_cast<HCERTSTORE>(hDisallowedUser.get()),
-+			        static_cast<HCERTSTORE>(hDisallowedMachine.get())))
-+				continue;
-+
-+			ERR_set_mark();
-+			const unsigned char *der = pCert->pbCertEncoded;
-+			X509 *x509 = d2i_X509(nullptr, &der, static_cast<long>(pCert->cbCertEncoded));
-+			if (!x509) {
-+				ERR_pop_to_mark();
-+				continue;
++		std::wstring wideHost;
++		if (!host.empty()) {
++			if (host.find('\0') != std::string::npos ||
++			    host.size() > static_cast<size_t>(INT_MAX)) {
++				X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_HOSTNAME_MISMATCH);
++				return 0;
 +			}
-+			ERR_clear_last_mark();
-+			cachedRoots.emplace_back(x509, X509_free);
++			const int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, host.data(),
++			                                     static_cast<int>(host.size()), nullptr, 0);
++			if (wlen <= 0) {
++				PLOG_WARNING << "MultiByteToWideChar failed for TLS hostname: " << GetLastError();
++				X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_HOSTNAME_MISMATCH);
++				return 0;
++			}
++			wideHost.resize(static_cast<size_t>(wlen));
++			if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, host.data(),
++			                        static_cast<int>(host.size()), wideHost.data(), wlen) != wlen) {
++				X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_HOSTNAME_MISMATCH);
++				return 0;
++			}
 +		}
 +
-+		PLOG_DEBUG << "Cached " << cachedRoots.size()
-+		           << " trusted root CA certificates from Windows certificate store";
-+	});
++		SSL_EXTRA_CERT_CHAIN_POLICY_PARA sslPolicyPara = {};
++		sslPolicyPara.cbSize = sizeof(sslPolicyPara);
++		sslPolicyPara.dwAuthType = AUTHTYPE_SERVER;
++		sslPolicyPara.fdwChecks = 0;
++		sslPolicyPara.pwszServerName = wideHost.empty() ? nullptr : wideHost.data();
 +
-+	return cachedRoots;
-+}
++		CERT_CHAIN_POLICY_PARA policyPara = {};
++		policyPara.cbSize = sizeof(policyPara);
++		policyPara.dwFlags = CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS;
++		policyPara.pvExtraPolicyPara = &sslPolicyPara;
 +
-+static void loadWindowsRootCertificates(SSL_CTX *ctx) {
-+	X509_STORE *store = SSL_CTX_get_cert_store(ctx);
-+	if (!store)
-+		return;
++		CERT_CHAIN_POLICY_STATUS policyStatus = {};
++		policyStatus.cbSize = sizeof(policyStatus);
 +
-+	const auto &roots = getCachedWindowsRootCertificates();
-+	for (const auto &cert : roots) {
-+		ERR_set_mark();
-+		if (X509_STORE_add_cert(store, cert.get()) == 1) {
-+			ERR_clear_last_mark();
-+		} else {
-+			ERR_pop_to_mark();
++		if (!CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, pChain.get(), &policyPara,
++		                                      &policyStatus)) {
++			PLOG_WARNING << "CertVerifyCertificateChainPolicy failed: " << GetLastError();
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
++			return 0;
 +		}
++
++		if (policyStatus.dwError != ERROR_SUCCESS) {
++			const int opensslErr = mapWindowsCertPolicyError(policyStatus.dwError);
++			PLOG_WARNING << "Windows TLS certificate verification failed (dwError=0x" << std::hex
++			             << policyStatus.dwError << std::dec << ", host=" << host << ")";
++			X509_STORE_CTX_set_error(storeCtx, opensslErr);
++			return 0;
++		}
++
++		// Defense-in-depth hostname / IP verification via OpenSSL X509_check_*.
++		if (!host.empty()) {
++			ERR_set_mark();
++			const int ipRes = X509_check_ip_asc(leaf, host.c_str(), 0);
++			if (ipRes == 1) {
++				ERR_pop_to_mark();
++			} else if (ipRes == -2) {
++				const int hostRes = X509_check_host(
++				    leaf, host.data(), host.size(), X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, nullptr);
++				ERR_pop_to_mark();
++				if (hostRes != 1) {
++					PLOG_WARNING << "OpenSSL TLS hostname check failed for host=" << host
++					             << " (rc=" << hostRes << ")";
++					X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_HOSTNAME_MISMATCH);
++					return 0;
++				}
++			} else {
++				ERR_pop_to_mark();
++				PLOG_WARNING << "OpenSSL TLS IP check failed for host=" << host
++				             << " (rc=" << ipRes << ")";
++				X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_IP_ADDRESS_MISMATCH);
++				return 0;
++			}
++		}
++
++		X509_STORE_CTX_set_error(storeCtx, X509_V_OK);
++		return 1;
++	} catch (const std::exception &e) {
++		PLOG_ERROR << "Windows TLS certificate verification exception: " << e.what();
++		X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
++		return 0;
++	} catch (...) {
++		PLOG_ERROR << "Unknown exception in Windows TLS certificate verification";
++		X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
++		return 0;
 +	}
 +}
 +
@@ -365,13 +454,17 @@ index cc09817..32266f5 100644
  VerifiedTlsTransport::VerifiedTlsTransport(
      variant<shared_ptr<TcpTransport>, shared_ptr<HttpProxyTransport>> lower, string host,
      certificate_ptr certificate, state_callback callback, [[maybe_unused]] optional<string> cacert)
-@@ -60,6 +384,19 @@ VerifiedTlsTransport::VerifiedTlsTransport(
+@@ -60,6 +470,23 @@ VerifiedTlsTransport::VerifiedTlsTransport(
  			}
  		}
  	}
 +#ifdef DC_UNITY_WIN32_ROOT_CA
 +	else {
-+		loadWindowsRootCertificates(mCtx);
++		// mHost was initialized from std::move(host) in TlsTransport's member initializer list
++		// and remains immutable until after SSL_free(mSsl) / SSL_CTX_free(mCtx) in ~TlsTransport().
++		SSL_CTX_set_cert_verify_callback(
++		    mCtx, &windowsCertVerifyCallback,
++		    static_cast<void *>(const_cast<optional<string> *>(&mHost)));
 +	}
 +#elif defined(DC_UNITY_MACOS_ROOT_CA)
 +	else {
@@ -386,33 +479,20 @@ index cc09817..32266f5 100644
  	SSL_set_verify_depth(mSsl, 4);
  #endif
 diff --git a/src/impl/websocket.cpp b/src/impl/websocket.cpp
-index c0cffa9..32deedc 100644
+index c0cffa92..0e268fdf 100644
 --- a/src/impl/websocket.cpp
 +++ b/src/impl/websocket.cpp
-@@ -26,6 +26,12 @@
- 
- #ifdef _WIN32
- #include <winsock2.h>
-+#include <winapifamily.h>
-+#ifdef WINAPI_FAMILY_PARTITION
-+#if !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
-+#define DC_UNITY_WIN_NON_DESKTOP 1
-+#endif
-+#endif
- #endif
- 
- namespace rtc::impl {
-@@ -385,9 +391,11 @@ shared_ptr<TlsTransport> WebSocket::initTlsTransport() {
+@@ -385,9 +385,11 @@ shared_ptr<TlsTransport> WebSocket::initTlsTransport() {
  
  		bool verify = tlsHost.has_value() && !config.disableTlsVerification;
  
 -#ifdef _WIN32
 -		if (std::exchange(verify, false)) {
 -			PLOG_WARNING << "TLS certificate verification with root CA is not supported on Windows";
-+#if defined(_WIN32) && (USE_MBEDTLS || defined(DC_UNITY_WIN_NON_DESKTOP))
++#if defined(_WIN32) && (USE_GNUTLS || USE_MBEDTLS)
 +		if (verify && !config.caCertificatePemFile.has_value()) {
 +			throw std::runtime_error(
-+			    "TLS certificate verification requires caCertificatePemFile on this Windows target "
++			    "TLS certificate verification requires caCertificatePemFile on this Windows TLS backend "
 +			    "(or set disableTlsVerification=true explicitly)");
  		}
  #endif

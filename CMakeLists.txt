@@ -205,14 +205,14 @@ foreach(cfg IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
 endforeach()
 
 if(DC_UNITY_IS_UWP)
-    # UWP links WindowsApp.lib automatically; static OpenSSL 3 needs BCrypt (desktop Crypt32/User32 are forbidden in UWP).
-    target_link_libraries(datachannel PRIVATE bcrypt)
+    # UWP links WindowsApp.lib automatically (providing WACK-approved Cert* TLS chain validation
+    # and BCrypt APIs); do NOT link desktop-only Crypt32/User32/Advapi32/BCrypt import libraries.
     # Visual Studio UWP (.vcxproj) enables /sdl by default, promoting C4703 in upstream usrsctp to a hard error.
     if(TARGET usrsctp)
         target_compile_options(usrsctp PRIVATE /wd4703)
     endif()
 elseif(WIN32)
-    # Static OpenSSL 3 on Windows Desktop needs Crypt32 and BCrypt in addition to ws2_32.
+    # Static OpenSSL 3 and Windows CryptoAPI TLS chain verification on Desktop need Crypt32 and BCrypt in addition to ws2_32.
     target_link_libraries(datachannel PRIVATE crypt32 bcrypt advapi32 user32)
 elseif(DC_UNITY_APPLE_EMBEDDED)
     # Static archive for Unity iOS / tvOS / visionOS ([DllImport("__Internal")]);
