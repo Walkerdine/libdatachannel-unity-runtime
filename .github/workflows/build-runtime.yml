@@ -1372,7 +1372,7 @@ jobs:
           cat > "$NOTES_FILE" <<EOF
           Precompiled native \`libdatachannel\` (${LIBDATACHANNEL_TAG}) binaries for Unity across all 15 platform/architecture targets.
 
-          - Licensed under **MPL-2.0** (\`libdatachannel\`, \`libjuice\`, \`plog\`), **BSD 3-Clause** (\`usrsctp\`, \`libsrtp2\`), and **Apache 2.0** (\`OpenSSL 3\`).
+          - Licensed under **MPL-2.0** (\`libdatachannel\`, \`libjuice\`), **MIT** (\`plog\`), **BSD 3-Clause** (\`usrsctp\`, \`libsrtp2\`), and **Apache 2.0** (\`OpenSSL 3\`).
           - Contains **only** compiled shared/static libraries (\`.dll\`, \`.so\`, \`.dylib\`, \`.a\`) plus license/notice text files (zero executables).
 
           ### SHA-256 Checksums
