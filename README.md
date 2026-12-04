@@ -12,7 +12,7 @@ Public MPL-2.0 source patches and GitHub Actions release pipeline building preco
 ## Licensing & MPL-2.0 Compliance
 
 - Upstream `libdatachannel` and `libjuice` are licensed under the **Mozilla Public License 2.0 (MPL-2.0)**.
-- Modifications in `patches/system-root-ca.patch`, `patches/peer-stats-c-api.patch`, `patches/ice-restart.patch`, and `patches/libjuice-mux-restart.patch` are licensed under the **MPL-2.0** and published openly here in compliance with Section 3.2 of the MPL-2.0.
+- Modifications in `patches/system-root-ca.patch`, `patches/peer-stats-c-api.patch`, `patches/ice-restart.patch`, `patches/rtp-packetizer-fixes.patch`, and `patches/libjuice-mux-restart.patch` are licensed under the **MPL-2.0** and published openly here in compliance with Section 3.2 of the MPL-2.0.
 - `plog` is licensed under the **MIT License**.
 - `usrsctp` and `libsrtp2` are licensed under the **BSD 3-Clause License**.
 - **OpenSSL 3** is licensed under the **Apache License 2.0**.

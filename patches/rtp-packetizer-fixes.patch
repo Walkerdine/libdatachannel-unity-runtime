@@ -1,0 +1,1359 @@
+diff --git a/include/rtc/av1rtppacketizer.hpp b/include/rtc/av1rtppacketizer.hpp
+index c2b2b79c..547a3dec 100644
+--- a/include/rtc/av1rtppacketizer.hpp
++++ b/include/rtc/av1rtppacketizer.hpp
+@@ -37,9 +37,11 @@ public:
+ 
+ private:
+ 	static std::vector<binary> extractTemporalUnitObus(const binary &data);
++	static std::vector<binary> fragmentSingleObu(const binary &data, size_t maxFragmentSize,
++	                                             bool isNewSequence);
+ 
+ 	std::vector<binary> fragment(binary data) override;
+-	std::vector<binary> fragmentObu(const binary &data);
++	std::vector<binary> fragmentObu(const binary &data, size_t maxFragmentSize);
+ 
+ 	const Packetization mPacketization;
+ 	const size_t mMaxFragmentSize;
+diff --git a/include/rtc/rtc.h b/include/rtc/rtc.h
+index bf7d09d5..b6605e6e 100644
+--- a/include/rtc/rtc.h
++++ b/include/rtc/rtc.h
+@@ -490,6 +490,11 @@ RTC_C_EXPORT int rtcGetCurrentTrackTimestamp(int id, uint32_t *timestamp);
+ // Set RTP timestamp for track identified by given id
+ RTC_C_EXPORT int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp);
+ 
++// Lock-free in-place update of RFC 8285 sdes:mid and playout-delay header extensions on an active packetizer
++// Pass 0 for midId or playoutDelayId to disable that extension.
++RTC_C_EXPORT int rtcSetTrackHeaderExtensions(int tr, uint8_t midId, uint8_t playoutDelayId,
++                                             uint16_t playoutDelayMin, uint16_t playoutDelayMax);
++
+ // Get timestamp of last RTCP SR, result is written to timestamp
+ RTC_C_EXPORT int rtcGetLastTrackSenderReportTimestamp(int id, uint32_t *timestamp);
+ 
+diff --git a/include/rtc/rtcpnackresponder.hpp b/include/rtc/rtcpnackresponder.hpp
+index 045d9566..30ebe8f5 100644
+--- a/include/rtc/rtcpnackresponder.hpp
++++ b/include/rtc/rtcpnackresponder.hpp
+@@ -15,6 +15,7 @@
+ #include "description.hpp"
+ #include "rtp.hpp"
+ 
++#include <atomic>
+ #include <mutex>
+ #include <queue>
+ #include <unordered_map>
+@@ -40,6 +41,8 @@ private:
+ 	uint16_t mRtxSequenceNumber = 0;
+ 	bool mRtxEnabled = false;
+ 	std::mutex mMutex;
++	std::atomic<SSRC> mOutboundSsrc{0};
++	std::atomic<bool> mHasOutboundSsrc{false};
+ 
+ 	// Packet storage
+ 	class RTC_CPP_EXPORT Storage {
+diff --git a/include/rtc/rtppacketizationconfig.hpp b/include/rtc/rtppacketizationconfig.hpp
+index 238b9195..7bba05b1 100644
+--- a/include/rtc/rtppacketizationconfig.hpp
++++ b/include/rtc/rtppacketizationconfig.hpp
+@@ -14,6 +14,8 @@
+ #include "dependencydescriptor.hpp"
+ #include "rtp.hpp"
+ 
++#include <atomic>
++
+ namespace rtc {
+ 
+ struct RTC_CPP_EXPORT VideoLayersAllocation;
+@@ -57,7 +59,7 @@ public:
+ 	uint8_t videoOrientation = 0;
+ 
+ 	// MID Extension Header
+-	uint8_t midId = 0;
++	std::atomic<uint8_t> midId{0};
+ 	optional<std::string> mid;
+ 
+ 	// RID Extension Header
+@@ -70,11 +72,71 @@ public:
+ 	optional<DependencyDescriptorContext> dependencyDescriptorContext;
+ 	// the negotiated ID of the playout delay header extension
+ 	// https://webrtc.googlesource.com/src/+/main/docs/native-code/rtp-hdrext/playout-delay/README.md
+-	uint8_t playoutDelayId = 0;
+-
+-	// Minimum/maxiumum playout delay, in 10ms intervals. A value of 10 would equal a 100ms delay
+-	uint16_t playoutDelayMin = 0;
+-	uint16_t playoutDelayMax = 0;
++	// Packed atomically as (id << 24) | ((min & 0xFFF) << 12) | (max & 0xFFF) for lock-free 32-bit safety
++	std::atomic<uint32_t> playoutDelayPacked{0};
++	// 32-bit seqlock counter coordinating tear-free (midId, playoutDelayPacked) snapshots across
++	// signaling updates and packetizer reads without 64-bit atomics (safe on 32-bit armeabi-v7a)
++	std::atomic<uint32_t> headerExtensionsSeq{0};
++
++	static uint32_t packPlayoutDelay(uint8_t id, uint16_t minUnits, uint16_t maxUnits) {
++		if (id == 0)
++			return 0;
++		uint16_t clampedMin = minUnits > 0x0FFFu ? uint16_t(0x0FFFu) : minUnits;
++		uint16_t clampedMax = maxUnits > 0x0FFFu ? uint16_t(0x0FFFu) : maxUnits;
++		if (clampedMax < clampedMin)
++			clampedMax = clampedMin;
++		return (uint32_t(id) << 24) | (uint32_t(clampedMin) << 12) | uint32_t(clampedMax);
++	}
++
++	static void unpackPlayoutDelay(uint32_t packed, uint8_t &id, uint16_t &minUnits,
++	                               uint16_t &maxUnits) {
++		id = static_cast<uint8_t>((packed >> 24) & 0xFFu);
++		minUnits = static_cast<uint16_t>((packed >> 12) & 0x0FFFu);
++		maxUnits = static_cast<uint16_t>(packed & 0x0FFFu);
++	}
++
++	void setPlayoutDelay(uint8_t id, uint16_t minUnits, uint16_t maxUnits) {
++		playoutDelayPacked.store(packPlayoutDelay(id, minUnits, maxUnits),
++		                         std::memory_order_release);
++	}
++
++	void loadPlayoutDelay(uint8_t &id, uint16_t &minUnits, uint16_t &maxUnits) const {
++		unpackPlayoutDelay(playoutDelayPacked.load(std::memory_order_acquire), id, minUnits,
++		                   maxUnits);
++	}
++
++	void setHeaderExtensions(uint8_t newMidId, uint8_t pdId, uint16_t pdMinUnits,
++	                         uint16_t pdMaxUnits) {
++		const uint32_t packed = packPlayoutDelay(pdId, pdMinUnits, pdMaxUnits);
++		uint32_t seq = headerExtensionsSeq.load(std::memory_order_relaxed);
++		while ((seq & 1u) != 0 ||
++		       !headerExtensionsSeq.compare_exchange_weak(seq, seq + 1u, std::memory_order_acquire,
++		                                                  std::memory_order_relaxed)) {
++			seq = headerExtensionsSeq.load(std::memory_order_relaxed);
++		}
++		std::atomic_thread_fence(std::memory_order_release);
++		midId.store(newMidId, std::memory_order_relaxed);
++		playoutDelayPacked.store(packed, std::memory_order_relaxed);
++		headerExtensionsSeq.store(seq + 2u, std::memory_order_release);
++	}
++
++	void loadHeaderExtensions(uint8_t &outMidId, uint8_t &outPdId, uint16_t &outPdMinUnits,
++	                          uint16_t &outPdMaxUnits) const {
++		for (;;) {
++			const uint32_t s1 = headerExtensionsSeq.load(std::memory_order_acquire);
++			if ((s1 & 1u) != 0)
++				continue;
++			const uint8_t midVal = midId.load(std::memory_order_relaxed);
++			const uint32_t pdPacked = playoutDelayPacked.load(std::memory_order_relaxed);
++			std::atomic_thread_fence(std::memory_order_acquire);
++			const uint32_t s2 = headerExtensionsSeq.load(std::memory_order_relaxed);
++			if (s1 == s2) {
++				outMidId = midVal;
++				unpackPlayoutDelay(pdPacked, outPdId, outPdMinUnits, outPdMaxUnits);
++				return;
++			}
++		}
++	}
+ 
+ 	// Google Video Layers Allocation for simulcast
+ 	// https://webrtc.googlesource.com/src/+/refs/heads/main/docs/native-code/rtp-hdrext/video-layers-allocation00
+@@ -114,6 +176,7 @@ public:
+ 	                       uint8_t videoOrientationId = 0);
+ 
+ 	RtpPacketizationConfig(const RtpPacketizationConfig &) = delete;
++	RtpPacketizationConfig &operator=(const RtpPacketizationConfig &) = delete;
+ 
+ 	/// Convert timestamp to seconds
+ 	/// @param timestamp Timestamp
+diff --git a/include/rtc/rtppacketizer.hpp b/include/rtc/rtppacketizer.hpp
+index df3fcc1e..a29ad1c7 100644
+--- a/include/rtc/rtppacketizer.hpp
++++ b/include/rtc/rtppacketizer.hpp
+@@ -45,6 +45,10 @@ protected:
+ 	/// @param data Input data
+ 	virtual std::vector<binary> fragment(binary data);
+ 
++	/// Computes effective max fragment size after subtracting current 4-byte-aligned RFC 8285
++	/// header extension overhead so runtime header extensions never overflow MTU.
++	size_t effectiveMaxFragmentSize(size_t maxFragmentSize) const;
++
+ 	/// Creates an RTP packet for a payload
+ 	/// @note This function increases the sequence number.
+ 	/// @param payload RTP payload
+@@ -52,6 +56,25 @@ protected:
+ 	virtual message_ptr packetize(const binary &payload, bool mark, shared_ptr<FrameInfo> frameInfo = nullptr);
+ 
+ private:
++	struct ExtensionHeaderLayout {
++		size_t alignedSize = 0;
++		bool twoByteHeader = false;
++		uint8_t midId = 0;
++		uint8_t playoutDelayId = 0;
++		uint16_t playoutDelayMin = 0;
++		uint16_t playoutDelayMax = 0;
++		bool setMid = false;
++		bool setRid = false;
++		bool setPlayoutDelay = false;
++		bool setColorSpace = false;
++		bool setVideoRotation = false;
++		bool setAbsCaptureTime = false;
++	};
++
++	ExtensionHeaderLayout computeExtensionHeaderLayout(bool setVideoRotation,
++	                                                   bool setAbsCaptureTime, size_t ddSize,
++	                                                   size_t vlaSize) const;
++
+ 	static const auto RtpHeaderSize = 12;
+ 	static const auto RtpExtHeaderCvoSize = 8;
+ 
+diff --git a/src/av1rtppacketizer.cpp b/src/av1rtppacketizer.cpp
+index afaf7de6..97f706e7 100644
+--- a/src/av1rtppacketizer.cpp
++++ b/src/av1rtppacketizer.cpp
+@@ -14,10 +14,12 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <cstring>
++#include <limits>
+ 
+ namespace rtc {
+ 
+-const auto payloadHeaderSize = 1;
++const size_t payloadHeaderSize = 1;
+ 
+ const auto zMask = byte(0b10000000);
+ const auto yMask = byte(0b01000000);
+@@ -28,19 +30,43 @@ const auto wBitshift = 4;
+ const auto obuFrameTypeMask = byte(0b01111000);
+ const auto obuFrameTypeBitshift = 3;
+ 
+-const auto obuHeaderSize = 1;
++const size_t obuHeaderSize = 1;
+ const auto obuHasExtensionMask = byte(0b00000100);
+ const auto obuHasSizeMask = byte(0b00000010);
+ 
+ const auto obuFrameTypeSequenceHeader = byte(1);
+-
+-const auto obuTemporalUnitDelimiter = std::vector<byte>{byte(0x12), byte(0x00)};
+-
+-const auto oneByteLeb128Size = 1;
++const auto obuFrameTypeTemporalDelimiter = byte(2);
++const auto obuFrameTypeTileList = byte(8);
+ 
+ const uint8_t sevenLsbBitmask = 0b01111111;
+ const uint8_t msbBitmask = 0b10000000;
+ 
++namespace {
++
++size_t leb128EncodedSize(size_t value) {
++	size_t size = 1;
++	while (value >= 0x80) {
++		value >>= 7;
++		size++;
++	}
++	return size;
++}
++
++size_t writeLeb128(binary &dst, size_t offset, size_t value) {
++	size_t written = 0;
++	do {
++		uint8_t b = static_cast<uint8_t>(value & sevenLsbBitmask);
++		value >>= 7;
++		if (value > 0)
++			b |= msbBitmask;
++		dst.at(offset + written) = byte(b);
++		written++;
++	} while (value > 0);
++	return written;
++}
++
++} // namespace
++
+ AV1RtpPacketizer::AV1RtpPacketizer(Packetization packetization,
+                                    shared_ptr<RtpPacketizationConfig> rtpConfig,
+                                    size_t maxFragmentSize)
+@@ -49,78 +75,141 @@ AV1RtpPacketizer::AV1RtpPacketizer(Packetization packetization,
+ std::vector<binary> AV1RtpPacketizer::extractTemporalUnitObus(const binary &data) {
+ 	std::vector<binary> obus;
+ 
+-	if (data.size() == 0) {
+-		return {};
++	if (data.empty()) {
++		return obus;
+ 	}
+ 
+-	// VAAPI doesn't seem to include delimiters
+ 	size_t index = 0;
+-	if (data.size() > 2 && (data.at(0) == obuTemporalUnitDelimiter.at(0)) &&
+-	    (data.at(1) == obuTemporalUnitDelimiter.at(1))) {
+-		index = 2;
+-	}
+ 	while (index < data.size()) {
+-		if ((data.at(index) & obuHasSizeMask) == byte(0)) {
+-			return obus;
++		const size_t startIndex = index;
++		const byte b0 = data.at(startIndex);
++		const byte obuType = (b0 & obuFrameTypeMask) >> obuFrameTypeBitshift;
++		const bool hasExtension = (b0 & obuHasExtensionMask) != byte(0);
++		const bool hasSizeField = (b0 & obuHasSizeMask) != byte(0);
++		const size_t headerSize = obuHeaderSize + (hasExtension ? 1 : 0);
++
++		if (startIndex + headerSize > data.size()) {
++			break;
+ 		}
+ 
+-		size_t startIndex = index;
+-		bool hasExtension = (data.at(index) & obuHasExtensionMask) != byte(0);
+-		size_t headerSize = obuHeaderSize + (hasExtension ? 1 : 0);
++		size_t payloadStart = startIndex + headerSize;
++		size_t obuLength = 0;
++
++		if (hasSizeField) {
++			// https://aomediacodec.github.io/av1-spec/#leb128
++			uint64_t decodedLength = 0;
++			uint8_t leb128Size = 0;
++			bool terminated = false;
++			while (leb128Size < 8) {
++				const size_t leb128Index = payloadStart + leb128Size;
++				if (leb128Index >= data.size()) {
++					break;
++				}
++
++				const uint8_t leb128Byte = uint8_t(data.at(leb128Index));
++				decodedLength |= (uint64_t(leb128Byte & sevenLsbBitmask) << (leb128Size * 7));
++				leb128Size++;
++
++				if (!(leb128Byte & msbBitmask)) {
++					terminated = true;
++					break;
++				}
++			}
+ 
+-		if (hasExtension) {
+-			index++;
+-		}
++			if (!terminated || decodedLength > uint64_t(std::numeric_limits<uint32_t>::max())) {
++				break;
++			}
+ 
+-		// https://aomediacodec.github.io/av1-spec/#leb128
+-		uint32_t obuLength = 0;
+-		uint8_t leb128Size = 0;
+-		while (leb128Size < 8) {
+-			auto leb128Index = index + leb128Size + obuHeaderSize;
+-			if (data.size() < leb128Index) {
++			payloadStart += leb128Size;
++			if (decodedLength > uint64_t(data.size() - payloadStart)) {
+ 				break;
+ 			}
+ 
+-			auto leb128_byte = uint8_t(data.at(leb128Index));
++			obuLength = static_cast<size_t>(decodedLength);
++		} else {
++			// Per AV1 spec §5.3.1, when obu_has_size_field == 0 the OBU extends to the end of the TU
++			obuLength = data.size() - payloadStart;
++		}
+ 
+-			obuLength |= ((leb128_byte & sevenLsbBitmask) << (leb128Size * 7));
+-			leb128Size++;
++		index = payloadStart + obuLength;
+ 
+-			if (!(leb128_byte & msbBitmask)) {
+-				break;
+-			}
++		// Per AOM AV1 RTP spec §5, OBU_TEMPORAL_DELIMITER (2) and OBU_TILE_LIST (8) MUST NOT be transmitted
++		if (obuType == obuFrameTypeTemporalDelimiter || obuType == obuFrameTypeTileList) {
++			continue;
+ 		}
+ 
+-		size_t payloadStart = startIndex + headerSize + leb128Size;
+ 		binary obu;
+ 		obu.reserve(headerSize + obuLength);
+-		obu.push_back(data.at(startIndex) & ~obuHasSizeMask);
++		obu.push_back(b0 & ~obuHasSizeMask);
+ 		if (hasExtension)
+ 			obu.push_back(data.at(startIndex + 1));
+-		if (payloadStart + obuLength <= data.size())
++		if (obuLength > 0)
+ 			obu.insert(obu.end(), data.begin() + payloadStart,
+ 			           data.begin() + payloadStart + obuLength);
+ 		obus.push_back(std::move(obu));
+-
+-		index += obuHeaderSize + leb128Size + obuLength;
+ 	}
+ 
+ 	return obus;
+ }
+ 
++std::vector<binary> AV1RtpPacketizer::fragmentSingleObu(const binary &data, size_t maxFragmentSize,
++                                                        bool isNewSequence) {
++	std::vector<binary> payloads;
++	if (data.empty() || maxFragmentSize <= payloadHeaderSize)
++		return payloads;
++
++	size_t index = 0;
++	size_t remaining = data.size();
++	while (remaining > 0) {
++		const size_t chunkSize = std::min(maxFragmentSize - payloadHeaderSize, remaining);
++		binary payload(payloadHeaderSize + chunkSize);
++
++		// W = 1 (single OBU element); N=1 strictly on the first fragment (index == 0, Z == 0) per AOM AV1 RTP §4.4
++		byte aggHeader = byte(1) << wBitshift;
++		if (isNewSequence && index == 0)
++			aggHeader |= nMask;
++		if (index > 0)
++			aggHeader |= zMask;
++		if (index + chunkSize < data.size())
++			aggHeader |= yMask;
++		payload.at(0) = aggHeader;
++
++		std::memcpy(payload.data() + payloadHeaderSize, data.data() + index, chunkSize);
++		payloads.push_back(std::move(payload));
++
++		index += chunkSize;
++		remaining -= chunkSize;
++	}
++
++	return payloads;
++}
++
+ std::vector<binary> AV1RtpPacketizer::fragment(binary data) {
++	const size_t maxFragmentSize = effectiveMaxFragmentSize(mMaxFragmentSize);
++	if (maxFragmentSize <= payloadHeaderSize)
++		return {};
++
+ 	if (mPacketization == AV1RtpPacketizer::Packetization::TemporalUnit) {
++		mSequenceHeader.reset();
+ 		std::vector<binary> result;
+ 		auto obus = extractTemporalUnitObus(data);
+-		for (auto obu : obus) {
+-			auto fragments = fragmentObu(obu);
++		for (const auto &obu : obus) {
++			auto fragments = fragmentObu(obu, maxFragmentSize);
+ 			result.reserve(result.size() + fragments.size());
+-			for(auto &fragment : fragments)
++			for (auto &fragment : fragments)
++				result.push_back(std::move(fragment));
++		}
++		if (mSequenceHeader) {
++			auto seqFragments =
++			    fragmentSingleObu(*mSequenceHeader, maxFragmentSize, /*isNewSequence=*/true);
++			mSequenceHeader.reset();
++			result.reserve(result.size() + seqFragments.size());
++			for (auto &fragment : seqFragments)
+ 				result.push_back(std::move(fragment));
+ 		}
+ 		return result;
+ 	} else {
+-		return fragmentObu(data);
++		return fragmentObu(data, maxFragmentSize);
+ 	}
+ }
+ 
+@@ -155,73 +244,82 @@ std::vector<binary> AV1RtpPacketizer::fragment(binary data) {
+  *
+  **/
+ 
+-std::vector<binary> AV1RtpPacketizer::fragmentObu(const binary &data) {
+-	std::vector<binary> payloads;
++std::vector<binary> AV1RtpPacketizer::fragmentObu(const binary &data, size_t maxFragmentSize) {
++	if (data.empty() || maxFragmentSize <= payloadHeaderSize)
++		return {};
+ 
+-	if (data.size() < 1)
++	const byte frameType = (data.at(0) & obuFrameTypeMask) >> obuFrameTypeBitshift;
++	if (frameType == obuFrameTypeTemporalDelimiter || frameType == obuFrameTypeTileList)
+ 		return {};
+ 
+ 	// Cache sequence header and packetize with next OBU
+-	auto frameType = (data.at(0) & obuFrameTypeMask) >> obuFrameTypeBitshift;
+ 	if (frameType == obuFrameTypeSequenceHeader) {
+-		if (data.size() + payloadHeaderSize + oneByteLeb128Size < mMaxFragmentSize) {
++		const size_t seqLebSize = leb128EncodedSize(data.size());
++		if (data.size() + payloadHeaderSize + seqLebSize < maxFragmentSize) {
+ 			mSequenceHeader = std::make_unique<binary>(data.begin(), data.end());
+ 			return {};
+ 		}
+-		mSequenceHeader = nullptr; // too large, fall through
++		mSequenceHeader.reset(); // too large to aggregate, emit standalone with N=1
++		return fragmentSingleObu(data, maxFragmentSize, /*isNewSequence=*/true);
+ 	}
+ 
+-	size_t index = 0;
+-	size_t remaining = data.size();
+-	while (remaining > 0) {
+-		size_t obuCount = 1;
+-		size_t metadataSize = payloadHeaderSize;
+-
+-		if (mSequenceHeader) {
+-			obuCount++;
+-			metadataSize += 1 + int(mSequenceHeader->size()); // 1 byte leb128
++	if (mSequenceHeader) {
++		const size_t seqSize = mSequenceHeader->size();
++		const size_t seqLebSize = leb128EncodedSize(seqSize);
++		const size_t metadataSize = payloadHeaderSize + seqLebSize + seqSize;
++		if (metadataSize >= maxFragmentSize) {
++			// Runtime MTU shrink: flush cached sequence header standalone with N=1, then fragment OBU
++			auto seqPayloads =
++			    fragmentSingleObu(*mSequenceHeader, maxFragmentSize, /*isNewSequence=*/true);
++			mSequenceHeader.reset();
++			auto obuPayloads = fragmentSingleObu(data, maxFragmentSize, /*isNewSequence=*/false);
++			seqPayloads.reserve(seqPayloads.size() + obuPayloads.size());
++			for (auto &p : obuPayloads)
++				seqPayloads.push_back(std::move(p));
++			return seqPayloads;
+ 		}
+ 
+-		binary payload(std::min(size_t(mMaxFragmentSize), remaining + metadataSize));
+-		size_t payloadOffset = payloadHeaderSize;
+-
+-		payload.at(0) = byte(obuCount) << wBitshift;
++		std::vector<binary> payloads;
++		const size_t firstChunkSize = std::min(maxFragmentSize - metadataSize, data.size());
++		binary firstPayload(metadataSize + firstChunkSize);
+ 
+-		// Packetize cached SequenceHeader
+-		if (obuCount == 2) {
+-			payload.at(0) ^= nMask;
+-			payload.at(1) = byte(mSequenceHeader->size() & sevenLsbBitmask);
+-			payloadOffset += oneByteLeb128Size;
+-
+-			assert(payloadOffset + mSequenceHeader->size() <= payload.size());
+-			std::memcpy(payload.data() + payloadOffset, mSequenceHeader->data(),
+-			            mSequenceHeader->size());
+-			payloadOffset += int(mSequenceHeader->size());
+-
+-			mSequenceHeader = nullptr;
+-		}
++		byte aggHeader = (byte(2) << wBitshift) | nMask;
++		if (firstChunkSize < data.size())
++			aggHeader |= yMask;
++		firstPayload.at(0) = aggHeader;
+ 
+-		// Copy as much of OBU as possible into Payload
+-		size_t payloadRemaining = payload.size() - payloadOffset;
+-		std::memcpy(payload.data() + payloadOffset, data.data() + index,
+-		            payloadRemaining);
+-		remaining -= payloadRemaining;
+-		index += payloadRemaining;
+-
+-		// Does this Fragment contain an OBU that started in a previous payload
+-		if (payloads.size() > 0) {
+-			payload.at(0) ^= zMask;
+-		}
+-
+-		// This OBU will be continued in next Payload
+-		if (index < data.size()) {
+-			payload.at(0) ^= yMask;
++		size_t payloadOffset = payloadHeaderSize;
++		payloadOffset += writeLeb128(firstPayload, payloadOffset, seqSize);
++		assert(payloadOffset + seqSize <= firstPayload.size());
++		std::memcpy(firstPayload.data() + payloadOffset, mSequenceHeader->data(), seqSize);
++		payloadOffset += seqSize;
++		mSequenceHeader.reset();
++
++		std::memcpy(firstPayload.data() + payloadOffset, data.data(), firstChunkSize);
++		payloads.push_back(std::move(firstPayload));
++
++		size_t index = firstChunkSize;
++		size_t remaining = data.size() - firstChunkSize;
++		while (remaining > 0) {
++			const size_t chunkSize = std::min(maxFragmentSize - payloadHeaderSize, remaining);
++			binary payload(payloadHeaderSize + chunkSize);
++
++			byte contHeader = (byte(1) << wBitshift) | zMask;
++			if (index + chunkSize < data.size())
++				contHeader |= yMask;
++			payload.at(0) = contHeader;
++
++			std::memcpy(payload.data() + payloadHeaderSize, data.data() + index, chunkSize);
++			payloads.push_back(std::move(payload));
++
++			index += chunkSize;
++			remaining -= chunkSize;
+ 		}
+ 
+-		payloads.push_back(std::move(payload));
++		return payloads;
+ 	}
+ 
+-	return payloads;
++	return fragmentSingleObu(data, maxFragmentSize, /*isNewSequence=*/false);
+ }
+ 
+ } // namespace rtc
+diff --git a/src/capi.cpp b/src/capi.cpp
+index 5d727a17..bd16796c 100644
+--- a/src/capi.cpp
++++ b/src/capi.cpp
+@@ -250,7 +250,7 @@ shared_ptr<RtcpSrReporter> getRtcpSrReporter(int id) {
+ 
+ void emplaceRtcpSrReporter(shared_ptr<RtcpSrReporter> ptr, int tr) {
+ 	std::lock_guard lock(mutex);
+-	rtcpSrReporterMap.emplace(std::make_pair(tr, ptr));
++	rtcpSrReporterMap.insert_or_assign(tr, std::move(ptr));
+ }
+ 
+ shared_ptr<RtpPacketizationConfig> getRtpConfig(int id) {
+@@ -264,7 +264,7 @@ shared_ptr<RtpPacketizationConfig> getRtpConfig(int id) {
+ 
+ void emplaceRtpConfig(shared_ptr<RtpPacketizationConfig> ptr, int tr) {
+ 	std::lock_guard lock(mutex);
+-	rtpConfigMap.emplace(std::make_pair(tr, ptr));
++	rtpConfigMap.insert_or_assign(tr, std::move(ptr));
+ }
+ 
+ shared_ptr<RtcpReceivingSession> getRtcpReceivingSession(int tr) {
+@@ -278,11 +278,12 @@ shared_ptr<RtcpReceivingSession> getRtcpReceivingSession(int tr) {
+ 
+ void emplaceRtcpReceivingSession(shared_ptr<RtcpReceivingSession> ptr, int tr) {
+ 	std::lock_guard lock(mutex);
+-	rtcpReceivingSessionMap.emplace(std::make_pair(tr, ptr));
++	rtcpReceivingSessionMap.insert_or_assign(tr, std::move(ptr));
+ }
+ 
+ shared_ptr<RtpPacketizationConfig>
+-createRtpPacketizationConfig(const rtcPacketizationHandlerInit *init) {
++createRtpPacketizationConfig(const rtcPacketizationHandlerInit *init,
++                             const shared_ptr<Track> &track) {
+ 	if (!init)
+ 		throw std::invalid_argument("Unexpected null pointer for packetization handler init");
+ 
+@@ -293,9 +294,10 @@ createRtpPacketizationConfig(const rtcPacketizationHandlerInit *init) {
+ 	                                                       init->payloadType, init->clockRate);
+ 	config->sequenceNumber = init->sequenceNumber;
+ 	config->timestamp = init->timestamp;
+-	config->playoutDelayId = init->playoutDelayId;
+-	config->playoutDelayMin = init->playoutDelayMin;
+-	config->playoutDelayMax = init->playoutDelayMax;
++	if (track && !track->mid().empty())
++		config->mid = track->mid();
++	config->midId.store(0, std::memory_order_relaxed);
++	config->setPlayoutDelay(init->playoutDelayId, init->playoutDelayMin, init->playoutDelayMax);
+ 	config->colorSpaceId = init->colorSpaceId;
+ 	config->colorChromaSitingHorz = init->colorChromaSitingHorz;
+ 	config->colorChromaSitingVert = init->colorChromaSitingVert;
+@@ -1329,7 +1331,7 @@ int rtcSetH264Packetizer(int tr, const rtcPacketizerInit *init) {
+ 	return wrap([&] {
+ 		auto track = getTrack(tr);
+ 		// create RTP configuration
+-		auto rtpConfig = createRtpPacketizationConfig(init);
++		auto rtpConfig = createRtpPacketizationConfig(init, track);
+ 		emplaceRtpConfig(rtpConfig, tr);
+ 		// create packetizer
+ 		auto nalSeparator = init ? init->nalSeparator : RTC_NAL_SEPARATOR_LENGTH;
+@@ -1346,7 +1348,7 @@ int rtcSetH265Packetizer(int tr, const rtcPacketizerInit *init) {
+ 	return wrap([&] {
+ 		auto track = getTrack(tr);
+ 		// create RTP configuration
+-		auto rtpConfig = createRtpPacketizationConfig(init);
++		auto rtpConfig = createRtpPacketizationConfig(init, track);
+ 		emplaceRtpConfig(rtpConfig, tr);
+ 		// create packetizer
+ 		auto nalSeparator = init ? init->nalSeparator : RTC_NAL_SEPARATOR_LENGTH;
+@@ -1363,7 +1365,7 @@ int rtcSetAV1Packetizer(int tr, const rtcPacketizerInit *init) {
+ 	return wrap([&] {
+ 		auto track = getTrack(tr);
+ 		// create RTP configuration
+-		auto rtpConfig = createRtpPacketizationConfig(init);
++		auto rtpConfig = createRtpPacketizationConfig(init, track);
+ 		emplaceRtpConfig(rtpConfig, tr);
+ 		// create packetizer
+ 		auto maxFragmentSize =
+@@ -1382,7 +1384,7 @@ int rtcSetVP8Packetizer(int tr, const rtcPacketizerInit *init) {
+ 	return wrap([&] {
+ 		auto track = getTrack(tr);
+ 		// create RTP configuration
+-		auto rtpConfig = createRtpPacketizationConfig(init);
++		auto rtpConfig = createRtpPacketizationConfig(init, track);
+ 		emplaceRtpConfig(rtpConfig, tr);
+ 		// create packetizer
+ 		auto maxFragmentSize =
+@@ -1397,7 +1399,7 @@ int rtcSetVP9Packetizer(int tr, const rtcPacketizerInit *init) {
+ 	return wrap([&] {
+ 		auto track = getTrack(tr);
+ 		// create RTP configuration
+-		auto rtpConfig = createRtpPacketizationConfig(init);
++		auto rtpConfig = createRtpPacketizationConfig(init, track);
+ 		emplaceRtpConfig(rtpConfig, tr);
+ 		// create packetizer
+ 		auto maxFragmentSize =
+@@ -1412,7 +1414,7 @@ int rtcSetOpusPacketizer(int tr, const rtcPacketizerInit *init) {
+ 	return wrap([&] {
+ 		auto track = getTrack(tr);
+ 		// create RTP configuration
+-		auto rtpConfig = createRtpPacketizationConfig(init);
++		auto rtpConfig = createRtpPacketizationConfig(init, track);
+ 		emplaceRtpConfig(rtpConfig, tr);
+ 		// create packetizer
+ 		auto packetizer = std::make_shared<OpusRtpPacketizer>(rtpConfig);
+@@ -1425,7 +1427,7 @@ int rtcSetAACPacketizer(int tr, const rtcPacketizerInit *init) {
+ 	return wrap([&] {
+ 		auto track = getTrack(tr);
+ 		// create RTP configuration
+-		auto rtpConfig = createRtpPacketizationConfig(init);
++		auto rtpConfig = createRtpPacketizationConfig(init, track);
+ 		emplaceRtpConfig(rtpConfig, tr);
+ 		// create packetizer
+ 		auto packetizer = std::make_shared<AACRtpPacketizer>(rtpConfig);
+@@ -1438,7 +1440,7 @@ int rtcSetPCMUPacketizer(int tr, const rtcPacketizerInit *init) {
+ 	return wrap([&] {
+ 		auto track = getTrack(tr);
+ 		// create RTP configuration
+-		auto rtpConfig = createRtpPacketizationConfig(init);
++		auto rtpConfig = createRtpPacketizationConfig(init, track);
+ 		emplaceRtpConfig(rtpConfig, tr);
+ 		// create packetizer
+ 		auto packetizer = std::make_shared<PCMURtpPacketizer>(rtpConfig);
+@@ -1451,7 +1453,7 @@ int rtcSetPCMAPacketizer(int tr, const rtcPacketizerInit *init) {
+ 	return wrap([&] {
+ 		auto track = getTrack(tr);
+ 		// create RTP configuration
+-		auto rtpConfig = createRtpPacketizationConfig(init);
++		auto rtpConfig = createRtpPacketizationConfig(init, track);
+ 		emplaceRtpConfig(rtpConfig, tr);
+ 		// create packetizer
+ 		auto packetizer = std::make_shared<PCMARtpPacketizer>(rtpConfig);
+@@ -1464,7 +1466,7 @@ int rtcSetG722Packetizer(int tr, const rtcPacketizerInit *init) {
+ 	return wrap([&] {
+ 		auto track = getTrack(tr);
+ 		// create RTP configuration
+-		auto rtpConfig = createRtpPacketizationConfig(init);
++		auto rtpConfig = createRtpPacketizationConfig(init, track);
+ 		emplaceRtpConfig(rtpConfig, tr);
+ 		// create packetizer
+ 		auto packetizer = std::make_shared<G722RtpPacketizer>(rtpConfig);
+@@ -1667,6 +1669,20 @@ int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp) {
+ 	});
+ }
+ 
++int rtcSetTrackHeaderExtensions(int tr, uint8_t midId, uint8_t playoutDelayId,
++                                uint16_t playoutDelayMin, uint16_t playoutDelayMax) {
++	return wrap([&] {
++		// Reject RFC 8285 §5 reserved stop ID (15) and colliding non-zero extension IDs
++		if (midId == 15 || playoutDelayId == 15)
++			return RTC_ERR_INVALID;
++		if (midId != 0 && playoutDelayId != 0 && midId == playoutDelayId)
++			return RTC_ERR_INVALID;
++		auto config = getRtpConfig(tr);
++		config->setHeaderExtensions(midId, playoutDelayId, playoutDelayMin, playoutDelayMax);
++		return RTC_ERR_SUCCESS;
++	});
++}
++
+ int rtcGetLastTrackSenderReportTimestamp(int id, uint32_t *timestamp) {
+ 	return wrap([&] {
+ 		auto sender = getRtcpSrReporter(id);
+diff --git a/src/h264rtppacketizer.cpp b/src/h264rtppacketizer.cpp
+index 07bc1310..b29b6905 100644
+--- a/src/h264rtppacketizer.cpp
++++ b/src/h264rtppacketizer.cpp
+@@ -33,7 +33,10 @@ H264RtpPacketizer::H264RtpPacketizer(Separator separator,
+     : RtpPacketizer(rtpConfig), mSeparator(separator), mMaxFragmentSize(maxFragmentSize) {}
+ 
+ std::vector<binary> H264RtpPacketizer::fragment(binary data) {
+-	return NalUnit::GenerateFragments(splitFrame(data), mMaxFragmentSize);
++	const size_t maxFragmentSize = effectiveMaxFragmentSize(mMaxFragmentSize);
++	if (maxFragmentSize <= 3)
++		return {};
++	return NalUnit::GenerateFragments(splitFrame(data), maxFragmentSize);
+ }
+ 
+ std::vector<NalUnit> H264RtpPacketizer::splitFrame(const binary &frame) {
+diff --git a/src/h265rtppacketizer.cpp b/src/h265rtppacketizer.cpp
+index 4061551c..a7c4a0dd 100644
+--- a/src/h265rtppacketizer.cpp
++++ b/src/h265rtppacketizer.cpp
+@@ -33,7 +33,10 @@ H265RtpPacketizer::H265RtpPacketizer(NalUnit::Separator separator,
+     : RtpPacketizer(std::move(rtpConfig)), mSeparator(separator), mMaxFragmentSize(maxFragmentSize) {}
+ 
+ std::vector<binary> H265RtpPacketizer::fragment(binary data) {
+-	return H265NalUnit::GenerateFragments(splitFrame(data), mMaxFragmentSize);
++	const size_t maxFragmentSize = effectiveMaxFragmentSize(mMaxFragmentSize);
++	if (maxFragmentSize <= 5)
++		return {};
++	return H265NalUnit::GenerateFragments(splitFrame(data), maxFragmentSize);
+ }
+ 
+ std::vector<H265NalUnit> H265RtpPacketizer::splitFrame(const binary &frame) {
+diff --git a/src/plihandler.cpp b/src/plihandler.cpp
+index 986d8094..cd25ee81 100644
+--- a/src/plihandler.cpp
++++ b/src/plihandler.cpp
+@@ -17,12 +17,15 @@ PliHandler::PliHandler(std::function<void(void)> onPli) : mOnPli(onPli) {}
+ 
+ void PliHandler::incoming(message_vector &messages, [[maybe_unused]] const message_callback &send) {
+ 	for (const auto &message : messages) {
++		if (message->type != Message::Control)
++			continue;
++
+ 		size_t offset = 0;
+ 		while ((sizeof(RtcpHeader) + offset) <= message->size()) {
+ 			auto header = reinterpret_cast<RtcpHeader *>(message->data() + offset);
+ 			size_t length = header->lengthInBytes();
+ 			// Ensure the full RTCP packet is within bounds before reading it
+-			if (offset + length > message->size())
++			if (length < sizeof(RtcpHeader) || offset + length > message->size())
+ 				break;
+ 
+ 			uint8_t payload_type = header->payloadType();
+diff --git a/src/rembhandler.cpp b/src/rembhandler.cpp
+index a56139cf..99ce83a4 100644
+--- a/src/rembhandler.cpp
++++ b/src/rembhandler.cpp
+@@ -25,11 +25,14 @@ RembHandler::RembHandler(std::function<void(unsigned int)> onRemb) : mOnRemb(onR
+ 
+ void RembHandler::incoming(message_vector &messages, [[maybe_unused]] const message_callback &send) {
+ 	for (const auto &message : messages) {
++		if (message->type != Message::Control)
++			continue;
++
+ 		size_t offset = 0;
+ 		while (offset + sizeof(RtcpHeader) <= message->size()) {
+ 			auto header = reinterpret_cast<RtcpHeader *>(message->data() + offset);
+ 			size_t length = header->lengthInBytes();
+-			if (offset + length > message->size())
++			if (length < sizeof(RtcpHeader) || offset + length > message->size())
+ 				break;
+ 
+ 			if (header->payloadType() == 206 && header->reportCount() == 15 && length >= sizeof(RtcpRemb)) {
+@@ -45,7 +48,7 @@ void RembHandler::incoming(message_vector &messages, [[maybe_unused]] const mess
+ 				}
+ 			}
+ 
+-			offset += header->lengthInBytes();
++			offset += length;
+ 		}
+ 	}
+ }
+diff --git a/src/rtcpnackresponder.cpp b/src/rtcpnackresponder.cpp
+index da33cb4d..86ff968b 100644
+--- a/src/rtcpnackresponder.cpp
++++ b/src/rtcpnackresponder.cpp
+@@ -82,14 +82,24 @@ void RtcpNackResponder::incoming(message_vector &messages, const message_callbac
+ 			continue;
+ 
+ 		size_t p = 0;
+-		while (p + sizeof(RtcpNack) <= message->size()) {
+-			auto nack = reinterpret_cast<RtcpNack *>(message->data() + p);
+-			p += nack->header.header.lengthInBytes();
+-			if (p > message->size())
++		while (p + sizeof(RtcpHeader) <= message->size()) {
++			auto header = reinterpret_cast<const RtcpHeader *>(message->data() + p);
++			size_t length = header->lengthInBytes();
++			if (length < sizeof(RtcpHeader) || p + length > message->size())
+ 				break;
+ 
+ 			// check if RTCP is NACK
+-			if (nack->header.header.payloadType() != 205 || nack->header.header.reportCount() != 1)
++			if (header->payloadType() != 205 || header->reportCount() != 1 ||
++			    length < sizeof(RtcpNack)) {
++				p += length;
++				continue;
++			}
++
++			auto nack = reinterpret_cast<RtcpNack *>(message->data() + p);
++			p += length;
++
++			if (mHasOutboundSsrc.load(std::memory_order_acquire) &&
++			    nack->header.mediaSourceSSRC() != mOutboundSsrc.load(std::memory_order_relaxed))
+ 				continue;
+ 
+ 			unsigned int fieldsCount = nack->getSeqNoCount();
+@@ -121,9 +131,16 @@ void RtcpNackResponder::incoming(message_vector &messages, const message_callbac
+ 
+ void RtcpNackResponder::outgoing(message_vector &messages,
+                                  [[maybe_unused]] const message_callback &send) {
+-	for (const auto &message : messages)
+-		if (message->type != Message::Control)
++	for (const auto &message : messages) {
++		if (message->type != Message::Control) {
++			if (message->size() >= sizeof(RtpHeader)) {
++				auto rtp = reinterpret_cast<const RtpHeader *>(message->data());
++				mOutboundSsrc.store(rtp->ssrc(), std::memory_order_relaxed);
++				mHasOutboundSsrc.store(true, std::memory_order_release);
++			}
+ 			mStorage->store(message);
++		}
++	}
+ }
+ 
+ message_ptr RtcpNackResponder::wrapInRtx(const message_ptr &original) {
+diff --git a/src/rtcpreceivingsession.cpp b/src/rtcpreceivingsession.cpp
+index 889d34d4..fd00d8e0 100644
+--- a/src/rtcpreceivingsession.cpp
++++ b/src/rtcpreceivingsession.cpp
+@@ -192,40 +192,48 @@ void RtcpReceivingSession::incoming(message_vector &messages, const message_call
+ 				PLOG_VERBOSE << "RTCP packet is too small, size=" << message->size();
+ 				continue;
+ 			}
+-			auto header = reinterpret_cast<const RtcpHeader *>(message->data());
+-			if (header->lengthInBytes() > message->size()) {
+-				COUNTER_BAD_RTCP_HEADER++;
+-				PLOG_VERBOSE << "RTCP length exceeds packet size, size=" << message->size();
+-				continue;
+-			}
+-			if (header->payloadType() == 201) { // RR
+-				if (message->size() < RtcpRr::SizeWithReportBlocks(0)) {
++			size_t offset = 0;
++			while (offset + sizeof(RtcpHeader) <= message->size()) {
++				auto header = reinterpret_cast<const RtcpHeader *>(message->data() + offset);
++				size_t length = header->lengthInBytes();
++				if (length < sizeof(RtcpHeader) || offset + length > message->size()) {
+ 					COUNTER_BAD_RTCP_HEADER++;
+-					PLOG_VERBOSE << "RTCP RR is too small, size=" << message->size();
+-					continue;
++					PLOG_VERBOSE << "RTCP length exceeds packet size, size=" << message->size();
++					break;
+ 				}
+-				auto rr = reinterpret_cast<const RtcpRr *>(message->data());
+-				mSsrc = rr->senderSSRC();
+-				rr->log();
+-			} else if (header->payloadType() == 200) { // SR
+-				if (message->size() < RtcpSr::Size(0)) {
+-					COUNTER_BAD_RTCP_HEADER++;
+-					PLOG_VERBOSE << "RTCP SR is too small, size=" << message->size();
+-					continue;
+-				}
+-				auto sr = reinterpret_cast<const RtcpSr *>(message->data());
+-				mSsrc = sr->senderSSRC();
+-				{
+-					std::lock_guard lock(mSyncMutex);
+-					mSyncTimestamps.rtpTimestamp = sr->rtpTimestamp();
+-					mSyncTimestamps.ntpTimestamp = sr->ntpTimestamp();
++				if (header->payloadType() == 201) { // RR
++					if (length < RtcpRr::SizeWithReportBlocks(0)) {
++						COUNTER_BAD_RTCP_HEADER++;
++						PLOG_VERBOSE << "RTCP RR is too small, size=" << length;
++						break;
++					}
++					auto rr = reinterpret_cast<const RtcpRr *>(message->data() + offset);
++					rr->log();
++				} else if (header->payloadType() == 200) { // SR
++					if (length < RtcpSr::Size(0)) {
++						COUNTER_BAD_RTCP_HEADER++;
++						PLOG_VERBOSE << "RTCP SR is too small, size=" << length;
++						break;
++					}
++					auto sr = reinterpret_cast<const RtcpSr *>(message->data() + offset);
++					const SSRC srSenderSsrc = sr->senderSSRC();
++					// Once inbound RTP has latched mSsrc, ignore bundled cross-track SRs
++					if (mSsrc == 0 || srSenderSsrc == mSsrc) {
++						mSsrc = srSenderSsrc;
++						{
++							std::lock_guard lock(mSyncMutex);
++							mSyncTimestamps.rtpTimestamp = sr->rtpTimestamp();
++							mSyncTimestamps.ntpTimestamp = sr->ntpTimestamp();
++						}
++						sr->log();
++
++						// TODO For the time being, we will send RR's/REMB's when we get an SR
++						pushRR(send, 0);
++						if (unsigned int bitrate = mRequestedBitrate.load(); bitrate > 0)
++							pushREMB(send, bitrate);
++					}
+ 				}
+-				sr->log();
+-
+-				// TODO For the time being, we will send RR's/REMB's when we get an SR
+-				pushRR(send, 0);
+-				if (unsigned int bitrate = mRequestedBitrate.load(); bitrate > 0)
+-					pushREMB(send, bitrate);
++				offset += length;
+ 			}
+ 			break;
+ 		}
+diff --git a/src/rtppacketizer.cpp b/src/rtppacketizer.cpp
+index b0153ac9..18b503dc 100644
+--- a/src/rtppacketizer.cpp
++++ b/src/rtppacketizer.cpp
+@@ -11,6 +11,7 @@
+ #include "rtppacketizer.hpp"
+ #include "video_layers_allocation.hpp"
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <cstring>
+ 
+@@ -25,83 +26,123 @@ std::vector<binary> RtpPacketizer::fragment(binary data) {
+ 	return {std::move(data)};
+ }
+ 
+-message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_ptr<FrameInfo> frameInfo) {
+-	size_t rtpExtHeaderSize = 0;
+-	bool twoByteHeader = false;
++RtpPacketizer::ExtensionHeaderLayout RtpPacketizer::computeExtensionHeaderLayout(
++    bool setVideoRotation, bool setAbsCaptureTime, size_t ddSize, size_t vlaSize) const {
++	ExtensionHeaderLayout layout;
++	if (!rtpConfig)
++		return layout;
+ 
+-	const bool setVideoRotation =
+-	    (rtpConfig->videoOrientationId != 0) && mark && (rtpConfig->videoOrientation != 0);
++	rtpConfig->loadHeaderExtensions(layout.midId, layout.playoutDelayId, layout.playoutDelayMin,
++	                                layout.playoutDelayMax);
+ 
+-	const bool setAbsCaptureTime =
+-	    rtpConfig->absCaptureTimeId > 0 && frameInfo && frameInfo->absCaptureTimeNtp.has_value();
++	layout.setVideoRotation = setVideoRotation;
++	layout.setAbsCaptureTime = setAbsCaptureTime;
++	layout.setPlayoutDelay = layout.playoutDelayId > 0;
++	layout.setColorSpace = rtpConfig->colorSpaceId > 0;
++	// Guard against >255B values that RtpExtensionHeader::writeTwoByteHeader rejects (RFC 8285 §4.3)
++	layout.setMid = layout.midId > 0 && rtpConfig->mid.has_value() && !rtpConfig->mid->empty() &&
++	                rtpConfig->mid->length() <= 255;
++	layout.setRid = rtpConfig->ridId > 0 && rtpConfig->rid.has_value() &&
++	                !rtpConfig->rid->empty() && rtpConfig->rid->length() <= 255;
+ 
+-	std::optional<DependencyDescriptorWriter> ddWriter;
+-	if (rtpConfig->dependencyDescriptorContext.has_value()) {
+-		ddWriter.emplace(*rtpConfig->dependencyDescriptorContext);
+-	}
++	const bool hasDd = ddSize > 0;
++	const bool hasVla = vlaSize > 0;
+ 
+-	// Decide if we are going to emit the Google Video Layers Allocation extension
+-	binary videoLayersAllocationBuf;
+-	if (rtpConfig->videoLayersAllocationId > 0 &&
+-		rtpConfig->videoLayersAllocationStreams &&
+-		shouldEmitVideoLayersAllocation(frameInfo)) {
+-		// Yes, generate it now so we can calculate total size
+-		videoLayersAllocationBuf = rtpConfig->videoLayersAllocationStreams->
+-				generate(rtpConfig->videoLayersAllocationStreamIndex);
+-	}
++	bool twoByteHeader = false;
++	if (hasDd && (ddSize > 16 || rtpConfig->dependencyDescriptorId > 14))
++		twoByteHeader = true;
+ 
+-	// Determine if a two-byte header is necessary
+-	// Check for dependency descriptor extension
+-	if (ddWriter.has_value()) {
+-		auto sizeBytes = ddWriter->getSize();
+-		if (sizeBytes > 16 || rtpConfig->dependencyDescriptorId > 14) {
+-			twoByteHeader = true;
+-		}
+-	}
+-	// Check for other extensions
+-	if ((setVideoRotation && rtpConfig->videoOrientationId > 14) ||
+-	    (rtpConfig->mid.has_value() && rtpConfig->midId > 14) ||
+-	    (rtpConfig->rid.has_value() && rtpConfig->ridId > 14) ||
+-	    (videoLayersAllocationBuf.size() > 14 || rtpConfig->videoLayersAllocationId > 14) ||
+-	    rtpConfig->playoutDelayId > 14 ||
+-	    (setAbsCaptureTime && rtpConfig->absCaptureTimeId > 14)) {
++	if ((layout.setVideoRotation && rtpConfig->videoOrientationId > 14) ||
++	    (layout.setMid && (layout.midId > 14 || rtpConfig->mid->length() > 16)) ||
++	    (layout.setRid && (rtpConfig->ridId > 14 || rtpConfig->rid->length() > 16)) ||
++	    (hasVla && (vlaSize > 16 || rtpConfig->videoLayersAllocationId > 14)) ||
++	    (layout.setPlayoutDelay && layout.playoutDelayId > 14) ||
++	    (layout.setColorSpace && rtpConfig->colorSpaceId > 14) ||
++	    (layout.setAbsCaptureTime && rtpConfig->absCaptureTimeId > 14)) {
+ 		twoByteHeader = true;
+ 	}
+-	size_t headerSize = twoByteHeader ? 2 : 1;
++	layout.twoByteHeader = twoByteHeader;
+ 
+-	if (setVideoRotation)
+-		rtpExtHeaderSize += headerSize + 1;
++	const size_t headerSize = twoByteHeader ? 2 : 1;
++	size_t rtpExtHeaderSize = 0;
+ 
+-	const bool setPlayoutDelay = rtpConfig->playoutDelayId > 0;
+-	const bool setColorSpace = rtpConfig->colorSpaceId > 0;
++	if (layout.setVideoRotation)
++		rtpExtHeaderSize += headerSize + 1;
+ 
+-	if (setPlayoutDelay)
++	if (layout.setPlayoutDelay)
+ 		rtpExtHeaderSize += headerSize + 3;
+ 
+-	if (setColorSpace)
++	if (layout.setColorSpace)
+ 		rtpExtHeaderSize += headerSize + 4;
+ 
+-	if (setAbsCaptureTime)
++	if (layout.setAbsCaptureTime)
+ 		rtpExtHeaderSize += headerSize + 8;
+ 
+-	if (rtpConfig->mid.has_value())
++	if (layout.setMid)
+ 		rtpExtHeaderSize += headerSize + rtpConfig->mid->length();
+ 
+-	if (rtpConfig->rid.has_value())
++	if (layout.setRid)
+ 		rtpExtHeaderSize += headerSize + rtpConfig->rid->length();
+ 
+-	if (!videoLayersAllocationBuf.empty())
+-		rtpExtHeaderSize += headerSize + videoLayersAllocationBuf.size();
++	if (hasVla)
++		rtpExtHeaderSize += headerSize + vlaSize;
+ 
+-	if (ddWriter.has_value())
+-		rtpExtHeaderSize += headerSize + ddWriter->getSize();
++	if (hasDd)
++		rtpExtHeaderSize += headerSize + ddSize;
+ 
+ 	if (rtpExtHeaderSize != 0)
+ 		rtpExtHeaderSize += 4;
+ 
+ 	// Align the size to the multiple of 4 bytes
+ 	// according to RFC 3550, sec. 5.3.1.
+-	rtpExtHeaderSize = (rtpExtHeaderSize + 3) & ~3;
++	layout.alignedSize = (rtpExtHeaderSize + 3) & ~size_t(3);
++	return layout;
++}
++
++size_t RtpPacketizer::effectiveMaxFragmentSize(size_t maxFragmentSize) const {
++	if (!rtpConfig)
++		return maxFragmentSize;
++
++	const bool setVideoRotation =
++	    (rtpConfig->videoOrientationId != 0) && (rtpConfig->videoOrientation != 0);
++	const bool setAbsCaptureTime = rtpConfig->absCaptureTimeId > 0;
++	const size_t extSize =
++	    computeExtensionHeaderLayout(setVideoRotation, setAbsCaptureTime, 0, 0).alignedSize;
++	if (extSize == 0)
++		return maxFragmentSize;
++
++	const size_t minFloor = std::min(maxFragmentSize, size_t(16));
++	return maxFragmentSize > extSize + minFloor ? (maxFragmentSize - extSize) : minFloor;
++}
++
++message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_ptr<FrameInfo> frameInfo) {
++	const bool setVideoRotation =
++	    (rtpConfig->videoOrientationId != 0) && mark && (rtpConfig->videoOrientation != 0);
++
++	const bool setAbsCaptureTime =
++	    rtpConfig->absCaptureTimeId > 0 && frameInfo && frameInfo->absCaptureTimeNtp.has_value();
++
++	std::optional<DependencyDescriptorWriter> ddWriter;
++	size_t ddSize = 0;
++	if (rtpConfig->dependencyDescriptorContext.has_value()) {
++		ddWriter.emplace(*rtpConfig->dependencyDescriptorContext);
++		ddSize = ddWriter->getSize();
++	}
++
++	// Decide if we are going to emit the Google Video Layers Allocation extension
++	binary videoLayersAllocationBuf;
++	if (rtpConfig->videoLayersAllocationId > 0 &&
++		rtpConfig->videoLayersAllocationStreams &&
++		shouldEmitVideoLayersAllocation(frameInfo)) {
++		// Yes, generate it now so we can calculate total size
++		videoLayersAllocationBuf = rtpConfig->videoLayersAllocationStreams->
++				generate(rtpConfig->videoLayersAllocationStreamIndex);
++	}
++
++	const auto extLayout = computeExtensionHeaderLayout(
++	    setVideoRotation, setAbsCaptureTime, ddSize, videoLayersAllocationBuf.size());
++	const size_t rtpExtHeaderSize = extLayout.alignedSize;
++	const bool twoByteHeader = extLayout.twoByteHeader;
+ 
+ 	auto message = make_message(RtpHeaderSize + rtpExtHeaderSize + payload.size());
+ 	auto *rtp = reinterpret_cast<RtpHeader *>(message->data());
+@@ -126,19 +167,19 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
+ 		extHeader->clearBody();
+ 
+ 		size_t offset = 0;
+-		if (setVideoRotation) {
++		if (extLayout.setVideoRotation) {
+ 			offset += extHeader->writeCurrentVideoOrientation(
+ 			    twoByteHeader, offset, rtpConfig->videoOrientationId, rtpConfig->videoOrientation);
+ 		}
+ 
+-		if (rtpConfig->mid.has_value()) {
++		if (extLayout.setMid) {
+ 			offset +=
+-			    extHeader->writeHeader(twoByteHeader, offset, rtpConfig->midId,
++			    extHeader->writeHeader(twoByteHeader, offset, extLayout.midId,
+ 			                           reinterpret_cast<const std::byte *>(rtpConfig->mid->c_str()),
+ 			                           rtpConfig->mid->length());
+ 		}
+ 
+-		if (rtpConfig->rid.has_value()) {
++		if (extLayout.setRid) {
+ 			offset +=
+ 			    extHeader->writeHeader(twoByteHeader, offset, rtpConfig->ridId,
+ 			                           reinterpret_cast<const std::byte *>(rtpConfig->rid->c_str()),
+@@ -146,11 +187,10 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
+ 		}
+ 
+ 		if (ddWriter.has_value()) {
+-			auto sizeBytes = ddWriter->getSize();
+-			std::vector<std::byte> buf(sizeBytes);
+-			ddWriter->writeTo(buf.data(), sizeBytes);
++			std::vector<std::byte> buf(ddSize);
++			ddWriter->writeTo(buf.data(), ddSize);
+ 			offset += extHeader->writeHeader(
+-			    twoByteHeader, offset, rtpConfig->dependencyDescriptorId, buf.data(), sizeBytes);
++			    twoByteHeader, offset, rtpConfig->dependencyDescriptorId, buf.data(), ddSize);
+ 		}
+ 
+ 		if (!videoLayersAllocationBuf.empty()) {
+@@ -160,19 +200,19 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
+ 				videoLayersAllocationBuf.size());
+ 		}
+ 
+-		if (setPlayoutDelay) {
+-			uint16_t min = rtpConfig->playoutDelayMin & 0xFFF;
+-			uint16_t max = rtpConfig->playoutDelayMax & 0xFFF;
++		if (extLayout.setPlayoutDelay) {
++			uint16_t min = extLayout.playoutDelayMin & 0xFFF;
++			uint16_t max = extLayout.playoutDelayMax & 0xFFF;
+ 
+ 			// 12 bits for min + 12 bits for max
+ 			byte data[] = {byte((min >> 4) & 0xFF), byte(((min & 0xF) << 4) | ((max >> 8) & 0xF)),
+ 			               byte(max & 0xFF)};
+ 
+ 			offset += extHeader->writeHeader(
+-			    twoByteHeader, offset, rtpConfig->playoutDelayId, data, 3);
++			    twoByteHeader, offset, extLayout.playoutDelayId, data, 3);
+ 		}
+ 
+-		if (setColorSpace) {
++		if (extLayout.setColorSpace) {
+ 			uint8_t range_chr = (rtpConfig->colorRange << 4) + (rtpConfig->colorChromaSitingHorz << 2) + rtpConfig->colorChromaSitingVert;
+ 
+ 			byte data[] = {byte(rtpConfig->colorPrimaries), byte(rtpConfig->colorTransfer),
+@@ -182,7 +222,7 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
+ 			    twoByteHeader, offset, rtpConfig->colorSpaceId, data, 4);
+ 		}
+ 
+-		if (setAbsCaptureTime) {
++		if (extLayout.setAbsCaptureTime) {
+ 			// 8-byte (shortened) form: 64-bit NTP timestamp, network order.
+ 			// https://webrtc.googlesource.com/src/+/refs/heads/main/docs/native-code/rtp-hdrext/abs-capture-time
+ 			uint64_t ntp = frameInfo ? frameInfo->absCaptureTimeNtp.value_or(0) : 0;
+@@ -210,6 +250,10 @@ void RtpPacketizer::outgoing(message_vector &messages,
+                              [[maybe_unused]] const message_callback &send) {
+ 	message_vector result;
+ 	for (const auto &message : messages) {
++		if (message->type == Message::Control) {
++			result.push_back(message);
++			continue;
++		}
+ 		if (const auto &frameInfo = message->frameInfo) {
+ 			if (frameInfo->payloadType && frameInfo->payloadType != rtpConfig->payloadType)
+ 				continue;
+diff --git a/src/vp8rtppacketizer.cpp b/src/vp8rtppacketizer.cpp
+index 5d5428fc..2a446b16 100644
+--- a/src/vp8rtppacketizer.cpp
++++ b/src/vp8rtppacketizer.cpp
+@@ -49,59 +49,26 @@ std::vector<binary> VP8RtpPacketizer::fragment(binary frame) {
+ 	 */
+ 
+ 	// First descriptor byte
+-	const uint8_t N = 0b00100000;
+ 	const uint8_t S = 0b00010000;
+ 
+-	/*
+-	 * The beginning of an encoded VP8 frame is referred to as an "uncompressed data chunk"
+-	 * in RFC6386 and co-serve as payload header in this RTP format. The codec bitstream
+-	 * format specifies two different variants of the uncompressed data chunk: a 3 octet
+-	 * version for interframes and a 10 octet version for key frames. The first 3 octets
+-	 * are common to both variants.
+-	 * See https://datatracker.ietf.org/doc/html/draft-ietf-payload-vp8-08#section-4.3
+-	 *
+-	 *  0 1 2 3 4 5 6 7
+-	 * +-+-+-+-+-+-+-+-+
+-	 * |Size0|H| VER |P|
+-	 * +-+-+-+-+-+-+-+-+
+-	 * |     Size1     |
+-	 * +-+-+-+-+-+-+-+-+
+-	 * |     Size2     |
+-	 * +-+-+-+-+-+-+-+-+
+-	 *
+-	 * H: Show frame bit as defined in RFC6386.
+-	 * VER: A version number as defined in RFC6386.
+-	 * P: Inverse key frame flag.  When set to 0 the current frame is a key frame.
+-	 *    When set to 1 the current frame is an interframe.
+-	 * SizeN: The size of the first partition size in bytes is calculated
+-	 *        from the 19 bits in Size0, Size1, and Size2 as 1stPartitionSize =
+-	 *        Size0 + 8 * Size1 + 2048 * Size2.
+-	 */
+-
+-	// First frame byte
+-	const uint8_t P = 0b00000001;
+-
+ 	if (frame.size() < 3)
+ 		return {};
+ 
+-	const bool isKeyframe = (std::to_integer<uint8_t>(frame[0]) & P) == 0;
+-
+ 	const size_t descriptorSize = 1;
+-	if (mMaxFragmentSize <= descriptorSize)
++	const size_t maxFragmentSize = effectiveMaxFragmentSize(mMaxFragmentSize);
++	if (maxFragmentSize <= descriptorSize)
+ 		return {};
+ 
+ 	std::vector<binary> payloads;
+ 	size_t index = 0;
+ 	while (index < frame.size()) {
+ 		size_t remaining = frame.size() - index;
+-		size_t payloadSize = std::min(mMaxFragmentSize - descriptorSize, remaining);
++		size_t payloadSize = std::min(maxFragmentSize - descriptorSize, remaining);
+ 
+ 		binary payload(descriptorSize + payloadSize);
+ 
+-		// Set 1-byte payload descriptor
++		// Set 1-byte payload descriptor (leave RFC 7741 N=0; interframes are generally reference frames)
+ 		uint8_t descriptor = 0;
+-		if (!isKeyframe)
+-			descriptor |= N;
+ 		if (index == 0)
+ 			descriptor |= S;
+ 		payload[0] = std::byte(descriptor);
+diff --git a/src/vp9rtppacketizer.cpp b/src/vp9rtppacketizer.cpp
+index 11c3eec3..45262bf1 100644
+--- a/src/vp9rtppacketizer.cpp
++++ b/src/vp9rtppacketizer.cpp
+@@ -48,39 +48,35 @@ std::vector<binary> VP9RtpPacketizer::fragment(binary frame) {
+ 
+ 	/*
+ 	 * VP9 uncompressed header (VP9 bitstream spec, Section 6.2):
+-	 * The first two bits of the first byte encode the frame marker (0b10),
+-	 * and the profile. Bit 3 (0x08) is the show_existing_frame flag.
+-	 * When show_existing_frame is 0, bit 2 (0x04) is 0 for a key frame
+-	 * and 1 for a non-key frame.
+-	 *
+-	 * However, the exact bit-level positions depend on the profile and
+-	 * other variable-length fields. A simpler heuristic used widely:
+-	 * a VP9 key frame starts with byte value 0x82 or 0x83 (frame marker
+-	 * 0b10 + profile bits), but this is fragile.
+-	 *
+-	 * The robust check: bit 3 (show_existing_frame) must be 0, and
+-	 * bit 2 is the frame_type: 0 = KEY_FRAME, 1 = NON_KEY_FRAME.
++	 * Bits 7..6 encode frame_marker (0b10), bits 5..4 encode profile_low_bit / profile_high_bit.
++	 * For Profiles 0-2, bit 3 (0x08) is show_existing_frame and bit 2 (0x04) is frame_type (0=keyframe).
++	 * For Profile 3 ((b0 & 0x30) == 0x30), bit 3 is reserved_zero, bit 2 (0x04) is show_existing_frame,
++	 * and bit 1 (0x02) is frame_type. When show_existing_frame == 1, the frame references a prior
++	 * buffer and MUST be marked as an inter-frame (P=1) per RFC 9628.
+ 	 */
+-	const uint8_t showExistingFrame = 0b00001000; // bit 3 (0x08)
+-	const uint8_t frameTypeBit = 0b00000100;     // bit 2 (0x04)
+-
+ 	if (frame.empty())
+ 		return {};
+ 
+-	bool isInterFrame = false;
+-	uint8_t firstFrameByte = std::to_integer<uint8_t>(frame[0]);
+-	if (!(firstFrameByte & showExistingFrame))
+-		isInterFrame = (firstFrameByte & frameTypeBit) != 0;
++	const uint8_t firstFrameByte = std::to_integer<uint8_t>(frame[0]);
++	bool isInterFrame = true;
++	if ((firstFrameByte & 0b11000000) == 0b10000000) {
++		const bool isProfile3 = (firstFrameByte & 0x30) == 0x30;
++		const uint8_t showExistingFrame = isProfile3 ? 0b00000100 : 0b00001000;
++		const uint8_t frameTypeBit = isProfile3 ? 0b00000010 : 0b00000100;
++		if (!(firstFrameByte & showExistingFrame))
++			isInterFrame = (firstFrameByte & frameTypeBit) != 0;
++	}
+ 
+ 	const size_t descriptorSize = 1;
+-	if (mMaxFragmentSize <= descriptorSize)
++	const size_t maxFragmentSize = effectiveMaxFragmentSize(mMaxFragmentSize);
++	if (maxFragmentSize <= descriptorSize)
+ 		return {};
+ 
+ 	std::vector<binary> payloads;
+ 	size_t index = 0;
+ 	while (index < frame.size()) {
+ 		size_t remaining = frame.size() - index;
+-		size_t payloadSize = std::min(mMaxFragmentSize - descriptorSize, remaining);
++		size_t payloadSize = std::min(maxFragmentSize - descriptorSize, remaining);
+ 		bool isFirst = (index == 0);
+ 		bool isLast = (index + payloadSize >= frame.size());
+ 

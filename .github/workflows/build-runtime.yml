@@ -108,7 +108,7 @@ jobs:
               Write-Host "Applied patch $PatchRel -> $RepoDir."
             }
           }
-          foreach ($p in @('patches/system-root-ca.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch')) {
+          foreach ($p in @('patches/system-root-ca.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch', 'patches/rtp-packetizer-fixes.patch')) {
             Apply-PatchIdempotent 'deps/libdatachannel' $p
           }
           if (-not (Test-Path 'deps/libdatachannel/deps/libjuice/src/conn_mux.c')) {
@@ -208,7 +208,7 @@ jobs:
             }
           }
           if ($env:ENABLE_MEDIA -eq 'ON') {
-            foreach ($sym in @('rtcAddTrackEx', 'rtcSetFrameCallback', 'rtcSetOpusPacketizer', 'rtcSetVP8Depacketizer')) {
+            foreach ($sym in @('rtcAddTrackEx', 'rtcSetFrameCallback', 'rtcSetOpusPacketizer', 'rtcSetVP8Depacketizer', 'rtcSetTrackHeaderExtensions')) {
               if ($exports -notmatch $sym) {
                 throw "Expected media C API export $sym not found in datachannel.dll"
               }
@@ -293,7 +293,7 @@ jobs:
               Write-Host "Applied patch $PatchRel -> $RepoDir."
             }
           }
-          foreach ($p in @('patches/system-root-ca.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch')) {
+          foreach ($p in @('patches/system-root-ca.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch', 'patches/rtp-packetizer-fixes.patch')) {
             Apply-PatchIdempotent 'deps/libdatachannel' $p
           }
           if (-not (Test-Path 'deps/libdatachannel/deps/libjuice/src/conn_mux.c')) {
@@ -434,7 +434,7 @@ jobs:
             }
           }
           if ($env:ENABLE_MEDIA -eq 'ON') {
-            foreach ($sym in @('rtcAddTrackEx', 'rtcSetFrameCallback', 'rtcSetOpusPacketizer', 'rtcSetVP8Depacketizer')) {
+            foreach ($sym in @('rtcAddTrackEx', 'rtcSetFrameCallback', 'rtcSetOpusPacketizer', 'rtcSetVP8Depacketizer', 'rtcSetTrackHeaderExtensions')) {
               if ($exports -notmatch $sym) {
                 throw "Expected media C API export $sym not found in UWP datachannel.dll"
               }
@@ -499,7 +499,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
+          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
@@ -642,6 +642,7 @@ jobs:
           if [ "${ENABLE_MEDIA}" = "ON" ]; then
             "$NM_BIN" -D --defined-only "$SO" | grep ' T rtcAddTrackEx$'
             "$NM_BIN" -D --defined-only "$SO" | grep ' T rtcSetOpusPacketizer$'
+            "$NM_BIN" -D --defined-only "$SO" | grep ' T rtcSetTrackHeaderExtensions$'
           fi
           if "$NM_BIN" -D --defined-only "$SO" | awk '$2 ~ /^[TWDBR]$/ {print $3}' | grep -Ev '^(rtc|_init|_fini|__bss_start|_edata|_end)'; then
             echo "ERROR: Unexpected non-rtc* symbol exported"
@@ -696,7 +697,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
+          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
@@ -794,6 +795,7 @@ jobs:
             if [ "${ENABLE_MEDIA}" = "ON" ]; then
               nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcAddTrackEx$'
               nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcSetOpusPacketizer$'
+              nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcSetTrackHeaderExtensions$'
             fi
             if nm -arch "$ARCH" -gU "$DYLIB" | awk '$2 ~ /^[TWDBRSC]$/ {print $3}' | grep -Ev '^_rtc'; then
               echo "ERROR: Unexpected non-rtc* symbol exported in macOS $ARCH slice"
@@ -880,7 +882,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
+          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
@@ -1003,6 +1005,7 @@ jobs:
           if [ "${ENABLE_MEDIA}" = "ON" ]; then
             nm -gU "${DIST_DIR}/libdatachannel.a" | grep ' T _rtcAddTrackEx$'
             nm -gU "${DIST_DIR}/libdatachannel.a" | grep ' T _rtcSetOpusPacketizer$'
+            nm -gU "${DIST_DIR}/libdatachannel.a" | grep ' T _rtcSetTrackHeaderExtensions$'
           fi
           if nm -gU "${DIST_DIR}/libdatachannel.a" | awk '$2 ~ /^[TWDBRSC]$/ && $3 !~ /^_rtc/ {print $2, $3; found=1} END {exit !found}'; then
             echo "ERROR: Unexpected third-party symbol leaked in Apple static libdatachannel.a"
@@ -1067,7 +1070,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch; do
+          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
@@ -1185,6 +1188,7 @@ jobs:
           if [ "${ENABLE_MEDIA}" = "ON" ]; then
             "${TOOLCHAIN_BIN}/llvm-nm" -D --defined-only "$SO" | grep ' T rtcAddTrackEx$'
             "${TOOLCHAIN_BIN}/llvm-nm" -D --defined-only "$SO" | grep ' T rtcSetOpusPacketizer$'
+            "${TOOLCHAIN_BIN}/llvm-nm" -D --defined-only "$SO" | grep ' T rtcSetTrackHeaderExtensions$'
           fi
           if "${TOOLCHAIN_BIN}/llvm-nm" -D --defined-only "$SO" | awk '$2 ~ /^[TWDBR]$/ {print $3}' | grep -Ev '^(rtc|_init|_fini|__bss_start|_edata|_end)'; then
             echo "ERROR: Unexpected non-rtc* symbol exported in Android libdatachannel.so"
