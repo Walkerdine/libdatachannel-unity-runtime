@@ -66,7 +66,7 @@ Source:  https://github.com/cisco/libsrtp
 License Text: https://github.com/cisco/libsrtp/blob/main/LICENSE
 
 -------------------------------------------------------------------------------
-6. OpenSSL 3
+6. OpenSSL 3 (v3.5.10)
 -------------------------------------------------------------------------------
 License: Apache License 2.0
 Source:  https://www.openssl.org/

@@ -19,6 +19,8 @@ option(DC_UNITY_BUILD_STATIC "Build datachannel as a static library (enabled aut
 option(DC_UNITY_STATIC_RUNTIME "Statically link C/C++ runtime (MSVC /MT on Windows Desktop, libstdc++/libgcc on Linux)" ON)
 option(DC_UNITY_STATIC_OPENSSL "Statically link OpenSSL into the plugin binary" ON)
 option(DC_UNITY_ENABLE_MEDIA "Enable WebRTC Media / SRTP / RTP Track support (links static libsrtp2)" ON)
+option(DC_UNITY_OPTIMIZE_SIZE "Enable dead-code elimination, ICF, visibility hiding, and reproducible path suppression in Release/MinSizeRel builds" ON)
+option(DC_UNITY_ENABLE_LTO "Enable Link-Time Optimization for non-UWP shared library builds (always forced OFF on UWP and Apple static .a)" OFF)
 option(DC_UNITY_FETCH_LIBDATACHANNEL "Fetch libdatachannel via FetchContent if deps/libdatachannel is absent" OFF)
 set(DC_UNITY_LIBDATACHANNEL_TAG "v0.25.0" CACHE STRING "libdatachannel git tag used when fetching")
 set(DC_UNITY_LIBDATACHANNEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libdatachannel" CACHE PATH "Path to libdatachannel source tree")
@@ -43,9 +45,60 @@ endif()
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+if(DC_UNITY_APPLE_EMBEDDED OR DC_UNITY_BUILD_STATIC OR DC_UNITY_IS_UWP)
+    # Apple static .a archives must remain free of LTO bitcode for Xcode portability,
+    # and UWP COFF .obj files must remain inspectable by dumpbin /symbols for WACK audits.
+    set(DC_UNITY_ENABLE_LTO OFF)
+endif()
+
 # Configure static runtime before adding subdirectories so usrsctp, libjuice, and libdatachannel inherit it.
 if(MSVC AND DC_UNITY_STATIC_RUNTIME)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+# Reproducible path suppression, hidden visibility, and section splitting (Release/MinSizeRel)
+# configured before add_subdirectory so libdatachannel, libjuice, usrsctp, and libsrtp2 inherit them.
+if(DC_UNITY_OPTIMIZE_SIZE)
+    set(_dc_opt_cfg "$<CONFIG:Release,MinSizeRel>")
+    if(MSVC)
+        # Keep RTTI enabled for libdatachannel (src/description.cpp uses dynamic_cast).
+        add_compile_options(
+            "$<${_dc_opt_cfg}:/Gy>"
+            "$<${_dc_opt_cfg}:/Gw>"
+            "$<${_dc_opt_cfg}:/Zc:inline>"
+            "$<${_dc_opt_cfg}:/Zf>"
+        )
+        set(_dc_trim_roots "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}")
+        if(EXISTS "${DC_UNITY_LIBDATACHANNEL_DIR}")
+            get_filename_component(_dc_sub_abs "${DC_UNITY_LIBDATACHANNEL_DIR}" ABSOLUTE)
+            list(APPEND _dc_trim_roots "${_dc_sub_abs}")
+        endif()
+        list(REMOVE_DUPLICATES _dc_trim_roots)
+        foreach(_dc_root IN LISTS _dc_trim_roots)
+            file(TO_NATIVE_PATH "${_dc_root}" _dc_root_native)
+            file(TO_CMAKE_PATH "${_dc_root}" _dc_root_cmake)
+            add_compile_options(
+                "$<${_dc_opt_cfg}:/d1trimfile:${_dc_root_native}\\>"
+                "$<${_dc_opt_cfg}:/d1trimfile:${_dc_root_cmake}/>"
+            )
+        endforeach()
+    else()
+        set(CMAKE_C_VISIBILITY_PRESET hidden)
+        set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+        set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+        add_compile_options(
+            "$<${_dc_opt_cfg}:-ffunction-sections>"
+            "$<${_dc_opt_cfg}:-fdata-sections>"
+            "$<${_dc_opt_cfg}:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.>"
+            "$<${_dc_opt_cfg}:-ffile-prefix-map=${CMAKE_BINARY_DIR}=.>"
+        )
+        if(EXISTS "${DC_UNITY_LIBDATACHANNEL_DIR}")
+            get_filename_component(_dc_sub_abs "${DC_UNITY_LIBDATACHANNEL_DIR}" ABSOLUTE)
+            if(NOT _dc_sub_abs STREQUAL "${CMAKE_SOURCE_DIR}/deps/libdatachannel")
+                add_compile_options("$<${_dc_opt_cfg}:-ffile-prefix-map=${_dc_sub_abs}=deps/libdatachannel>")
+            endif()
+        endif()
+    endif()
 endif()
 
 if(DC_UNITY_STATIC_OPENSSL)
@@ -192,6 +245,65 @@ endif()
 # Ensure the datachannel target is built as part of the default ALL target.
 add_custom_target(dc-unity-plugin ALL DEPENDS datachannel)
 
+if(DC_UNITY_OPTIMIZE_SIZE)
+    set(_dc_opt_cfg "$<CONFIG:Release,MinSizeRel>")
+    if(NOT WIN32 AND NOT DC_UNITY_APPLE_EMBEDDED AND TARGET datachannel)
+        # libdatachannel's rtc.h defines RTC_C_EXPORT empty on non-Windows; keep src/capi.cpp
+        # default-visible so linker version-script / -exported_symbol exports rtc* while all
+        # internal C++ translation units remain hidden.
+        get_target_property(_dc_sources datachannel SOURCES)
+        foreach(_dc_src IN LISTS _dc_sources)
+            if(_dc_src MATCHES "(^|/)capi\\.cpp$")
+                set_source_files_properties("${_dc_src}"
+                    TARGET_DIRECTORY datachannel
+                    PROPERTIES COMPILE_OPTIONS "-fvisibility=default"
+                )
+            endif()
+        endforeach()
+    endif()
+
+    # Strip unwind tables strictly on pure-C static dependencies (Linux/Android ELF only;
+    # never on C++ datachannel which catches exceptions).
+    if(UNIX AND NOT APPLE)
+        foreach(_dc_c_dep IN ITEMS juice juice-static usrsctp srtp2)
+            if(TARGET ${_dc_c_dep})
+                target_compile_options(${_dc_c_dep} PRIVATE
+                    "$<${_dc_opt_cfg}:-fno-unwind-tables>"
+                    "$<${_dc_opt_cfg}:-fno-asynchronous-unwind-tables>"
+                )
+            endif()
+        endforeach()
+    endif()
+
+    if(MSVC AND NOT DC_UNITY_BUILD_STATIC)
+        target_link_options(datachannel PRIVATE
+            "$<${_dc_opt_cfg}:/OPT:REF>"
+            "$<${_dc_opt_cfg}:/OPT:ICF=5>"
+            "$<${_dc_opt_cfg}:/INCREMENTAL:NO>"
+            "$<${_dc_opt_cfg}:/BREPRO>"
+            "$<${_dc_opt_cfg}:/DEBUG:NONE>"
+        )
+    endif()
+endif()
+
+if(DC_UNITY_ENABLE_LTO AND NOT DC_UNITY_BUILD_STATIC AND NOT DC_UNITY_APPLE_EMBEDDED AND NOT DC_UNITY_IS_UWP)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT _dc_ipo_supported OUTPUT _dc_ipo_error)
+    if(_dc_ipo_supported)
+        message(STATUS "dc-unity: enabling Release/MinSizeRel LTO on datachannel shared build")
+        foreach(_dc_lto_tgt IN ITEMS datachannel juice juice-static usrsctp srtp2)
+            if(TARGET ${_dc_lto_tgt})
+                set_target_properties(${_dc_lto_tgt} PROPERTIES
+                    INTERPROCEDURAL_OPTIMIZATION_RELEASE ON
+                    INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL ON
+                )
+            endif()
+        endforeach()
+    else()
+        message(WARNING "dc-unity: LTO requested but unsupported by toolchain: ${_dc_ipo_error}")
+    endif()
+endif()
+
 set_target_properties(datachannel PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/artifacts"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/artifacts"
@@ -241,6 +353,11 @@ elseif(APPLE)
         target_link_options(datachannel PRIVATE
             -Wl,-exported_symbol,_rtc*
         )
+        if(DC_UNITY_OPTIMIZE_SIZE)
+            target_link_options(datachannel PRIVATE
+                "$<$<CONFIG:Release,MinSizeRel>:-Wl,-dead_strip>"
+            )
+        endif()
     endif()
 elseif(ANDROID)
     # Android shared plugin: c++_static STL, 16 KB page alignment (Android 15+ Google Play),
@@ -258,6 +375,12 @@ elseif(ANDROID)
             -Wl,-z,noexecstack
             -Wl,-z,max-page-size=16384
         )
+        if(DC_UNITY_OPTIMIZE_SIZE)
+            target_link_options(datachannel PRIVATE
+                "$<$<CONFIG:Release,MinSizeRel>:-Wl,--gc-sections>"
+                "$<$<CONFIG:Release,MinSizeRel>:-Wl,--icf=safe>"
+            )
+        endif()
     endif()
 elseif(UNIX)
     # Linux x64 shared plugin: unversioned libdatachannel.so, static libstdc++/libgcc,
@@ -279,5 +402,10 @@ elseif(UNIX)
             -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/datachannel.map
             -Wl,-z,noexecstack
         )
+        if(DC_UNITY_OPTIMIZE_SIZE)
+            target_link_options(datachannel PRIVATE
+                "$<$<CONFIG:Release,MinSizeRel>:-Wl,--gc-sections>"
+            )
+        endif()
     endif()
 endif()

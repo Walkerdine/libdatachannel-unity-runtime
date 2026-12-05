@@ -24,16 +24,28 @@ on:
         required: false
         default: ''
         type: string
+      include_legacy_32bit:
+        description: 'Include legacy 32-bit targets (win-x86, uwp-x86, android-armeabi-v7a)'
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
   group: build-runtime-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   LIBDATACHANNEL_TAG: ${{ inputs.libdatachannel_tag || 'v0.25.0' }}
   ENABLE_MEDIA: ${{ format('{0}', inputs.enable_media) != 'false' && 'ON' || 'OFF' }}
-  OPENSSL_VERSION: '3.5.0'
-  OPENSSL_SHA256: '344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0'
+  INCLUDE_LEGACY_32BIT: ${{ format('{0}', inputs.include_legacy_32bit) != 'false' && 'true' || 'false' }}
+  OPENSSL_VERSION: '3.5.10'
+  OPENSSL_SHA256: '809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03'
+  OPENSSL_MINIMAL_FLAGS: >-
+    no-shared no-module no-quic no-legacy no-engine no-dso no-async no-cms no-cmp no-ct
+    no-ts no-ocsp no-srp no-psk no-gost no-sm2 no-sm3 no-sm4 no-aria no-camellia
+    no-seed no-bf no-cast no-des no-rc2 no-rc4 no-idea no-md4 no-mdc2
+    no-whirlpool no-rmd160 no-ssl3 no-tls1 no-tls1_1 no-dtls1 no-http
+    no-apps no-docs no-tests no-filenames no-err no-ml-kem no-ml-dsa no-slh-dsa
   ANDROID_API_LEVEL: '24'
 
 jobs:
@@ -47,19 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x86_64
-            vs_arch: x64
-            vcpkg_triplet: x64-windows-static
-            artifact: datachannel-win-x64
-          - arch: x86
-            vs_arch: Win32
-            vcpkg_triplet: x86-windows-static
-            artifact: datachannel-win-x86
-          - arch: arm64
-            vs_arch: ARM64
-            vcpkg_triplet: arm64-windows-static
-            artifact: datachannel-win-arm64
+        include: ${{ fromJson(format('{0}', inputs.include_legacy_32bit) != 'false' && '[{"arch":"x86_64","vs_arch":"x64","vcvars_arch":"x64","openssl_target":"VC-WIN64A","artifact":"datachannel-win-x64"},{"arch":"x86","vs_arch":"Win32","vcvars_arch":"x64_x86","openssl_target":"VC-WIN32","artifact":"datachannel-win-x86"},{"arch":"arm64","vs_arch":"ARM64","vcvars_arch":"x64_arm64","openssl_target":"VC-WIN64-ARM","artifact":"datachannel-win-arm64"}]' || '[{"arch":"x86_64","vs_arch":"x64","vcvars_arch":"x64","openssl_target":"VC-WIN64A","artifact":"datachannel-win-x64"},{"arch":"arm64","vs_arch":"ARM64","vcvars_arch":"x64_arm64","openssl_target":"VC-WIN64-ARM","artifact":"datachannel-win-arm64"}]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -133,6 +133,7 @@ jobs:
           }
           Write-Host "Using generator: $gen ($vsPath)"
           "VS_GENERATOR=$gen" >> $env:GITHUB_ENV
+          "VS_INSTALL_PATH=$vsPath" >> $env:GITHUB_ENV
 
           $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
           $envLines = cmd /c "`"$vcvars`" >nul && set"
@@ -143,35 +144,105 @@ jobs:
             }
           }
 
-      - name: Cache vcpkg static OpenSSL binaries (${{ matrix.arch }})
+      - name: Cache static OpenSSL ${{ env.OPENSSL_VERSION }} for Windows ${{ matrix.arch }}
+        id: cache-openssl-win
         uses: actions/cache@v5
         with:
-          path: ${{ runner.temp }}/vcpkg-cache
-          key: vcpkg-win-${{ matrix.arch }}-static-openssl-v1-${{ hashFiles('CMakeLists.txt') }}
-          restore-keys: |
-            vcpkg-win-${{ matrix.arch }}-static-openssl-v1-
+          path: ${{ runner.temp }}/openssl-win-${{ matrix.arch }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-win-${{ matrix.arch }}-min-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
 
-      - name: Install static OpenSSL via vcpkg (${{ matrix.vcpkg_triplet }})
+      - name: Build static OpenSSL ${{ env.OPENSSL_VERSION }} for Windows ${{ matrix.arch }}
+        if: steps.cache-openssl-win.outputs.cache-hit != 'true'
         shell: pwsh
-        env:
-          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-cache
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "openssl:${{ matrix.vcpkg_triplet }}"
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed." }
+          $work = Join-Path $env:RUNNER_TEMP "openssl-build-win-${{ matrix.arch }}"
+          $out = Join-Path $env:RUNNER_TEMP "openssl-win-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $work, $out | Out-Null
+
+          $perlExe = @('C:\Strawberry\perl\bin\perl.exe', 'C:\Perl64\bin\perl.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $perlExe) {
+            choco install -y strawberryperl --no-progress
+            $perlExe = 'C:\Strawberry\perl\bin\perl.exe'
+          }
+          if (-not (Test-Path $perlExe)) { throw "Native Windows Strawberry Perl not found." }
+          $perlDir = Split-Path $perlExe -Parent
+
+          $nasmDir = @('C:\Program Files\NASM', 'C:\ProgramData\chocolatey\bin') | Where-Object { Test-Path (Join-Path $_ 'nasm.exe') } | Select-Object -First 1
+          if (-not $nasmDir -and "${{ matrix.arch }}" -ne "arm64") {
+            if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+              choco install -y nasm --no-progress
+            }
+            $nasmCmd = Get-Command nasm -ErrorAction SilentlyContinue
+            if ($nasmCmd) { $nasmDir = Split-Path $nasmCmd.Source -Parent }
+          }
+
+          $tar = Join-Path $work "openssl.tar.gz"
+          curl.exe -fsSL --retry 3 "https://github.com/openssl/openssl/releases/download/openssl-$($env:OPENSSL_VERSION)/openssl-$($env:OPENSSL_VERSION).tar.gz" -o $tar
+          $actualSha = (Get-FileHash -Algorithm SHA256 -Path $tar).Hash.ToLowerInvariant()
+          if ($actualSha -ne $env:OPENSSL_SHA256) {
+            throw "OpenSSL SHA-256 mismatch: expected $($env:OPENSSL_SHA256), got $actualSha"
+          }
+          Push-Location $work
+          try {
+            cmake -E tar xzf $tar
+          } finally {
+            Pop-Location
+          }
+
+          $src = Join-Path $work "openssl-$($env:OPENSSL_VERSION)"
+          $srcForward = $src -replace '\\', '/'
+          $vcvarsAll = Join-Path $env:VS_INSTALL_PATH "VC\Auxiliary\Build\vcvarsall.bat"
+          $extraPath = if ($nasmDir) { "$perlDir;$nasmDir" } else { "$perlDir" }
+          $minFlags = ($env:OPENSSL_MINIMAL_FLAGS -replace '\s+', ' ').Trim()
+          $cfgArgs = "${{ matrix.openssl_target }} $minFlags no-winstore no-uplink /Gy /Gw /Zc:inline /MT /Zl `"/d1trimfile:$src`" `"/d1trimfile:$srcForward`" `"--prefix=C:\Program Files\OpenSSL`" `"--openssldir=C:\Program Files\Common Files\SSL`" --libdir=lib"
+          $cfgBat = Join-Path $work "configure-openssl.cmd"
+          @(
+            "@echo off",
+            "setlocal",
+            "set `"PATH=$extraPath;%PATH%`"",
+            "call `"$vcvarsAll`" ${{ matrix.vcvars_arch }} || exit /b 1",
+            "cd /d `"$src`" || exit /b 1",
+            "`"$perlExe`" Configure $cfgArgs || exit /b 1"
+          ) | Set-Content -Path $cfgBat -Encoding ASCII
+          & cmd.exe /c "`"$cfgBat`""
+          if ($LASTEXITCODE -ne 0) { throw "OpenSSL Configure failed for Windows ${{ matrix.arch }}." }
+
+          # Strip /Zi /Fdossl_static.pdb so parallel jom builds never contend on mspdbsrv and static libs omit PDB paths.
+          $mkPath = Join-Path $src "Makefile"
+          (Get-Content -Raw -Path $mkPath) -replace '/Zi\s+/Fd\S+\s*', '' | Set-Content -Path $mkPath -NoNewline
+
+          $buildBat = Join-Path $work "build-openssl.cmd"
+          @(
+            "@echo off",
+            "setlocal",
+            "set `"PATH=$extraPath;%PATH%`"",
+            "call `"$vcvarsAll`" ${{ matrix.vcvars_arch }} || exit /b 1",
+            "cd /d `"$src`" || exit /b 1",
+            "where jom >nul 2>nul && (jom -j %NUMBER_OF_PROCESSORS% build_libs || exit /b 1) || (nmake build_libs || exit /b 1)"
+          ) | Set-Content -Path $buildBat -Encoding ASCII
+          & cmd.exe /c "`"$buildBat`""
+          if ($LASTEXITCODE -ne 0) { throw "Static OpenSSL build failed for Windows ${{ matrix.arch }}." }
+
+          New-Item -ItemType Directory -Force -Path "$out\lib", "$out\include\openssl" | Out-Null
+          Copy-Item -Force (Join-Path $src "libssl.lib") (Join-Path $out "lib\libssl.lib")
+          Copy-Item -Force (Join-Path $src "libcrypto.lib") (Join-Path $out "lib\libcrypto.lib")
+          Copy-Item -Force (Join-Path $src "include\openssl\*.h") (Join-Path $out "include\openssl")
 
       - name: Configure & build datachannel.dll (${{ matrix.arch }})
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          $ossl = (Join-Path $env:RUNNER_TEMP "openssl-win-${{ matrix.arch }}") -replace '\\', '/'
           cmake -S . -B "build-win-${{ matrix.arch }}" `
             -G "$env:VS_GENERATOR" `
             -A "${{ matrix.vs_arch }}" `
-            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
-            "-DVCPKG_TARGET_TRIPLET=${{ matrix.vcpkg_triplet }}" `
+            "-DOPENSSL_ROOT_DIR=$ossl" `
+            "-DOPENSSL_INCLUDE_DIR=$ossl/include" `
+            "-DOPENSSL_CRYPTO_LIBRARY=$ossl/lib/libcrypto.lib" `
+            "-DOPENSSL_SSL_LIBRARY=$ossl/lib/libssl.lib" `
             "-DDC_UNITY_STATIC_RUNTIME=ON" `
             "-DDC_UNITY_STATIC_OPENSSL=ON" `
             "-DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON" `
@@ -220,6 +291,7 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: build-win-${{ matrix.arch }}/artifacts/datachannel.dll
+          retention-days: 1
           if-no-files-found: error
 
   # ===========================================================================
@@ -232,19 +304,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x86_64
-            vs_arch: x64
-            vcpkg_triplet: x64-uwp-static-md
-            artifact: datachannel-uwp-x64
-          - arch: arm64
-            vs_arch: ARM64
-            vcpkg_triplet: arm64-uwp-static-md
-            artifact: datachannel-uwp-arm64
-          - arch: x86
-            vs_arch: Win32
-            vcpkg_triplet: x86-uwp-static-md
-            artifact: datachannel-uwp-x86
+        include: ${{ fromJson(format('{0}', inputs.include_legacy_32bit) != 'false' && '[{"arch":"x86_64","vs_arch":"x64","vcvars_arch":"x64 uwp","openssl_target":"VC-WIN64A-UWP","artifact":"datachannel-uwp-x64"},{"arch":"arm64","vs_arch":"ARM64","vcvars_arch":"x64_arm64 uwp","openssl_target":"VC-WIN64-ARM-UWP","artifact":"datachannel-uwp-arm64"},{"arch":"x86","vs_arch":"Win32","vcvars_arch":"x64_x86 uwp","openssl_target":"VC-WIN32-UWP","artifact":"datachannel-uwp-x86"}]' || '[{"arch":"x86_64","vs_arch":"x64","vcvars_arch":"x64 uwp","openssl_target":"VC-WIN64A-UWP","artifact":"datachannel-uwp-x64"},{"arch":"arm64","vs_arch":"ARM64","vcvars_arch":"x64_arm64 uwp","openssl_target":"VC-WIN64-ARM-UWP","artifact":"datachannel-uwp-arm64"}]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -318,6 +378,7 @@ jobs:
           }
           Write-Host "Using generator: $gen ($vsPath)"
           "VS_GENERATOR=$gen" >> $env:GITHUB_ENV
+          "VS_INSTALL_PATH=$vsPath" >> $env:GITHUB_ENV
 
           $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
           $envLines = cmd /c "`"$vcvars`" >nul && set"
@@ -328,40 +389,108 @@ jobs:
             }
           }
 
-      - name: Cache vcpkg static UWP OpenSSL binaries (${{ matrix.arch }})
+      - name: Cache static OpenSSL ${{ env.OPENSSL_VERSION }} for UWP ${{ matrix.arch }}
+        id: cache-openssl-uwp
         uses: actions/cache@v5
         with:
-          path: ${{ runner.temp }}/vcpkg-cache
-          key: vcpkg-uwp-${{ matrix.arch }}-static-md-openssl-v1-${{ hashFiles('CMakeLists.txt', 'cmake/triplets/*.cmake') }}
-          restore-keys: |
-            vcpkg-uwp-${{ matrix.arch }}-static-md-openssl-v1-
+          path: ${{ runner.temp }}/openssl-uwp-${{ matrix.arch }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-uwp-${{ matrix.arch }}-min-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
 
-      - name: Install static OpenSSL for UWP (${{ matrix.vcpkg_triplet }})
+      - name: Build static OpenSSL ${{ env.OPENSSL_VERSION }} for UWP ${{ matrix.arch }}
+        if: steps.cache-openssl-uwp.outputs.cache-hit != 'true'
         shell: pwsh
-        env:
-          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-cache
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
-          $tripletsDir = (Resolve-Path "cmake/triplets").Path
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "openssl:${{ matrix.vcpkg_triplet }}" "--overlay-triplets=$tripletsDir"
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed." }
+          $work = Join-Path $env:RUNNER_TEMP "openssl-build-uwp-${{ matrix.arch }}"
+          $out = Join-Path $env:RUNNER_TEMP "openssl-uwp-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $work, $out | Out-Null
+
+          $perlExe = @('C:\Strawberry\perl\bin\perl.exe', 'C:\Perl64\bin\perl.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $perlExe) {
+            choco install -y strawberryperl --no-progress
+            $perlExe = 'C:\Strawberry\perl\bin\perl.exe'
+          }
+          if (-not (Test-Path $perlExe)) { throw "Native Windows Strawberry Perl not found." }
+          $perlDir = Split-Path $perlExe -Parent
+
+          $nasmDir = @('C:\Program Files\NASM', 'C:\ProgramData\chocolatey\bin') | Where-Object { Test-Path (Join-Path $_ 'nasm.exe') } | Select-Object -First 1
+          if (-not $nasmDir -and "${{ matrix.arch }}" -ne "arm64") {
+            if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+              choco install -y nasm --no-progress
+            }
+            $nasmCmd = Get-Command nasm -ErrorAction SilentlyContinue
+            if ($nasmCmd) { $nasmDir = Split-Path $nasmCmd.Source -Parent }
+          }
+
+          $tar = Join-Path $work "openssl.tar.gz"
+          curl.exe -fsSL --retry 3 "https://github.com/openssl/openssl/releases/download/openssl-$($env:OPENSSL_VERSION)/openssl-$($env:OPENSSL_VERSION).tar.gz" -o $tar
+          $actualSha = (Get-FileHash -Algorithm SHA256 -Path $tar).Hash.ToLowerInvariant()
+          if ($actualSha -ne $env:OPENSSL_SHA256) {
+            throw "OpenSSL SHA-256 mismatch: expected $($env:OPENSSL_SHA256), got $actualSha"
+          }
+          Push-Location $work
+          try {
+            cmake -E tar xzf $tar
+          } finally {
+            Pop-Location
+          }
+
+          $src = Join-Path $work "openssl-$($env:OPENSSL_VERSION)"
+          $srcForward = $src -replace '\\', '/'
+          $vcvarsAll = Join-Path $env:VS_INSTALL_PATH "VC\Auxiliary\Build\vcvarsall.bat"
+          $extraPath = if ($nasmDir) { "$perlDir;$nasmDir" } else { "$perlDir" }
+          $minFlags = ($env:OPENSSL_MINIMAL_FLAGS -replace '\s+', ' ').Trim()
+          # Override 10-main.conf's no-shared /MT with /MD /Zl so UWP static OpenSSL matches the dynamic UWP CRT with zero LNK4098 conflicts.
+          $cfgArgs = "${{ matrix.openssl_target }} $minFlags no-winstore /Gy /Gw /Zc:inline /MD /Zl `"/d1trimfile:$src`" `"/d1trimfile:$srcForward`" `"--prefix=C:\Program Files\OpenSSL`" `"--openssldir=C:\Program Files\Common Files\SSL`" --libdir=lib"
+          $cfgBat = Join-Path $work "configure-openssl-uwp.cmd"
+          @(
+            "@echo off",
+            "setlocal",
+            "set `"PATH=$extraPath;%PATH%`"",
+            "call `"$vcvarsAll`" ${{ matrix.vcvars_arch }} || exit /b 1",
+            "cd /d `"$src`" || exit /b 1",
+            "`"$perlExe`" Configure $cfgArgs || exit /b 1"
+          ) | Set-Content -Path $cfgBat -Encoding ASCII
+          & cmd.exe /c "`"$cfgBat`""
+          if ($LASTEXITCODE -ne 0) { throw "OpenSSL UWP Configure failed for ${{ matrix.arch }}." }
+
+          # Strip /Zi /Fdossl_static.pdb so parallel jom builds never contend on mspdbsrv and static libs omit PDB paths.
+          $mkPath = Join-Path $src "Makefile"
+          (Get-Content -Raw -Path $mkPath) -replace '/Zi\s+/Fd\S+\s*', '' | Set-Content -Path $mkPath -NoNewline
+
+          $buildBat = Join-Path $work "build-openssl-uwp.cmd"
+          @(
+            "@echo off",
+            "setlocal",
+            "set `"PATH=$extraPath;%PATH%`"",
+            "call `"$vcvarsAll`" ${{ matrix.vcvars_arch }} || exit /b 1",
+            "cd /d `"$src`" || exit /b 1",
+            "where jom >nul 2>nul && (jom -j %NUMBER_OF_PROCESSORS% build_libs || exit /b 1) || (nmake build_libs || exit /b 1)"
+          ) | Set-Content -Path $buildBat -Encoding ASCII
+          & cmd.exe /c "`"$buildBat`""
+          if ($LASTEXITCODE -ne 0) { throw "Static OpenSSL UWP build failed for ${{ matrix.arch }}." }
+
+          New-Item -ItemType Directory -Force -Path "$out\lib", "$out\include\openssl" | Out-Null
+          Copy-Item -Force (Join-Path $src "libssl.lib") (Join-Path $out "lib\libssl.lib")
+          Copy-Item -Force (Join-Path $src "libcrypto.lib") (Join-Path $out "lib\libcrypto.lib")
+          Copy-Item -Force (Join-Path $src "include\openssl\*.h") (Join-Path $out "include\openssl")
 
       - name: Configure & build UWP datachannel.dll (${{ matrix.arch }})
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $tripletsDir = (Resolve-Path "cmake/triplets").Path
+          $ossl = (Join-Path $env:RUNNER_TEMP "openssl-uwp-${{ matrix.arch }}") -replace '\\', '/'
           cmake -S . -B "build-uwp-${{ matrix.arch }}" `
             -G "$env:VS_GENERATOR" `
             -A "${{ matrix.vs_arch }}" `
             "-DCMAKE_SYSTEM_NAME=WindowsStore" `
             "-DCMAKE_SYSTEM_VERSION=10.0" `
-            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
-            "-DVCPKG_OVERLAY_TRIPLETS=$tripletsDir" `
-            "-DVCPKG_TARGET_TRIPLET=${{ matrix.vcpkg_triplet }}" `
+            "-DOPENSSL_ROOT_DIR=$ossl" `
+            "-DOPENSSL_INCLUDE_DIR=$ossl/include" `
+            "-DOPENSSL_CRYPTO_LIBRARY=$ossl/lib/libcrypto.lib" `
+            "-DOPENSSL_SSL_LIBRARY=$ossl/lib/libssl.lib" `
             "-DDC_UNITY_STATIC_RUNTIME=OFF" `
             "-DDC_UNITY_STATIC_OPENSSL=ON" `
             "-DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON" `
@@ -399,10 +528,8 @@ jobs:
               throw "Expected WACK-approved OS TLS trust import '$reqImport' not found in UWP datachannel.dll"
             }
           }
-          # Note: static OpenSSL 3.2+ (vcpkg x64/arm64/x86-uwp-static-md) compiles winstore_store.c, which may
-          # import CertOpenSystemStoreW via WindowsApp.lib (WINAPI_PARTITION_APP). Assert forbidden desktop-only
-          # imports are absent from datachannel.dll and verify our own verifiedtlstransport*.obj never calls CertOpenSystemStore*.
-          foreach ($badImport in @('CertOpenSystemStoreA', 'CryptDecodeObjectEx', 'LocalFree', 'LoadLibraryA', 'LoadLibraryW')) {
+          # Built with no-winstore, so neither OpenSSL nor verifiedtlstransport.obj references CertOpenSystemStore*.
+          foreach ($badImport in @('CertOpenSystemStoreA', 'CertOpenSystemStoreW', 'CryptDecodeObjectEx', 'LocalFree', 'LoadLibraryA', 'LoadLibraryW')) {
             if ($imports -match "\b$([regex]::Escape($badImport))\b") {
               throw "Forbidden desktop-only import '$badImport' found in UWP datachannel.dll"
             }
@@ -446,6 +573,7 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: build-uwp-${{ matrix.arch }}/artifacts/datachannel.dll
+          retention-days: 1
           if-no-files-found: error
 
   # ===========================================================================
@@ -461,9 +589,11 @@ jobs:
         include:
           - arch: x86_64
             cross: false
+            openssl_target: linux-x86_64
             artifact: datachannel-linux-x64
           - arch: arm64
             cross: true
+            openssl_target: linux-aarch64
             artifact: datachannel-linux-arm64
     steps:
       - name: Checkout repository
@@ -505,65 +635,48 @@ jobs:
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
           apply_patch deps/libdatachannel/deps/libjuice patches/libjuice-mux-restart.patch
 
-      - name: Install build dependencies (x86_64)
-        if: ${{ !matrix.cross }}
+      - name: Install build dependencies (${{ matrix.arch }})
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
           APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          PKGS=(libssl-dev)
-          command -v ninja >/dev/null 2>&1 || PKGS+=(ninja-build)
-          command -v cmake >/dev/null 2>&1 || PKGS+=(cmake)
-          command -v g++ >/dev/null 2>&1 || PKGS+=(build-essential)
-          if ! (sudo apt-get "${APT_OPTS[@]}" update && sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${PKGS[@]}"); then
-            echo "Default Ubuntu mirror stalled or failed; falling back to archive.ubuntu.com..."
-            if [ -f /etc/apt/apt-mirrors.txt ]; then
-              sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
-            fi
-            if [ -f /etc/apt/sources.list ]; then
-              sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list
-            fi
-            sudo apt-get "${APT_OPTS[@]}" update
-            sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${PKGS[@]}"
+          PKGS=()
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            PKGS+=(gcc-aarch64-linux-gnu g++-aarch64-linux-gnu)
+          else
+            command -v g++ >/dev/null 2>&1 || PKGS+=(build-essential)
           fi
-
-      - name: Install cross-compile dependencies (ARM64)
-        if: ${{ matrix.cross }}
-        run: |
-          set -euo pipefail
-          export DEBIAN_FRONTEND=noninteractive
-          APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          PKGS=(gcc-aarch64-linux-gnu g++-aarch64-linux-gnu)
           command -v ninja >/dev/null 2>&1 || PKGS+=(ninja-build)
           command -v cmake >/dev/null 2>&1 || PKGS+=(cmake)
           command -v make >/dev/null 2>&1 || PKGS+=(make)
           command -v perl >/dev/null 2>&1 || PKGS+=(perl)
-          if ! (sudo apt-get "${APT_OPTS[@]}" update && sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${PKGS[@]}"); then
-            echo "Default Ubuntu mirror stalled or failed; falling back to archive.ubuntu.com..."
-            if [ -f /etc/apt/apt-mirrors.txt ]; then
-              sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
+          if [ "${#PKGS[@]}" -gt 0 ]; then
+            if ! (sudo apt-get "${APT_OPTS[@]}" update && sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${PKGS[@]}"); then
+              echo "Default Ubuntu mirror stalled or failed; falling back to archive.ubuntu.com..."
+              if [ -f /etc/apt/apt-mirrors.txt ]; then
+                sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
+              fi
+              if [ -f /etc/apt/sources.list ]; then
+                sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list
+              fi
+              sudo apt-get "${APT_OPTS[@]}" update
+              sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${PKGS[@]}"
             fi
-            if [ -f /etc/apt/sources.list ]; then
-              sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list
-            fi
-            sudo apt-get "${APT_OPTS[@]}" update
-            sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${PKGS[@]}"
           fi
 
-      - name: Cache static OpenSSL for Linux ARM64
-        if: ${{ matrix.cross }}
-        id: cache-openssl-linux-arm64
+      - name: Cache static OpenSSL ${{ env.OPENSSL_VERSION }} for Linux ${{ matrix.arch }}
+        id: cache-openssl-linux
         uses: actions/cache@v5
         with:
-          path: ${{ runner.temp }}/openssl-linux-arm64
-          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-linux-arm64-pic-etcssl-v1
+          path: ${{ runner.temp }}/openssl-linux-${{ matrix.arch }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-linux-${{ matrix.arch }}-min-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
 
-      - name: Build static OpenSSL for Linux ARM64
-        if: ${{ matrix.cross && steps.cache-openssl-linux-arm64.outputs.cache-hit != 'true' }}
+      - name: Build static OpenSSL ${{ env.OPENSSL_VERSION }} for Linux ${{ matrix.arch }}
+        if: steps.cache-openssl-linux.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          WORK="${RUNNER_TEMP}/openssl-build-linux-arm64"
-          OUT="${RUNNER_TEMP}/openssl-linux-arm64"
+          WORK="${RUNNER_TEMP}/openssl-build-linux-${{ matrix.arch }}"
+          OUT="${RUNNER_TEMP}/openssl-linux-${{ matrix.arch }}"
           mkdir -p "$WORK"
           cd "$WORK"
 
@@ -572,45 +685,47 @@ jobs:
           tar -xzf openssl.tar.gz
           cd "openssl-${OPENSSL_VERSION}"
 
-          CROSS_COMPILE=aarch64-linux-gnu- ./Configure linux-aarch64 \
-            no-shared no-tests no-apps no-docs -fPIC \
-            --prefix="$OUT" --openssldir=/etc/ssl --libdir=lib
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            export CROSS_COMPILE="aarch64-linux-gnu-"
+          fi
+          # shellcheck disable=SC2086
+          ./Configure "${{ matrix.openssl_target }}" ${OPENSSL_MINIMAL_FLAGS} \
+            -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden \
+            "-ffile-prefix-map=${WORK}=." \
+            --prefix=/usr --openssldir=/etc/ssl --libdir=lib
           make -j"$(nproc)" build_libs
-          make install_dev
+          STAGE="${WORK}/stage"
+          rm -rf "$STAGE" "$OUT"
+          mkdir -p "$STAGE" "$OUT"
+          make DESTDIR="$STAGE" install_dev
+          mv "$STAGE/usr/"* "$OUT/"
 
-      - name: Configure & build libdatachannel.so (x86_64)
-        if: ${{ !matrix.cross }}
+      - name: Configure & build libdatachannel.so (${{ matrix.arch }})
         run: |
-          cmake -S . -B build-linux-x86_64 \
+          OPENSSL_LINUX="${RUNNER_TEMP}/openssl-linux-${{ matrix.arch }}"
+          EXTRA_ARGS=()
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            EXTRA_ARGS+=(
+              -DCMAKE_SYSTEM_NAME=Linux
+              -DCMAKE_SYSTEM_PROCESSOR=aarch64
+              -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc
+              -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++
+            )
+          fi
+          cmake -S . -B "build-linux-${{ matrix.arch }}" \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            "${EXTRA_ARGS[@]}" \
+            -DCMAKE_FIND_ROOT_PATH="${OPENSSL_LINUX}" \
+            -DOPENSSL_ROOT_DIR="${OPENSSL_LINUX}" \
+            -DOPENSSL_INCLUDE_DIR="${OPENSSL_LINUX}/include" \
+            -DOPENSSL_CRYPTO_LIBRARY="${OPENSSL_LINUX}/lib/libcrypto.a" \
+            -DOPENSSL_SSL_LIBRARY="${OPENSSL_LINUX}/lib/libssl.a" \
             -DDC_UNITY_STATIC_RUNTIME=ON \
             -DDC_UNITY_STATIC_OPENSSL=ON \
             -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON \
             -DDC_UNITY_ENABLE_MEDIA="${ENABLE_MEDIA}"
-          cmake --build build-linux-x86_64 --target datachannel --parallel
-
-      - name: Configure & build libdatachannel.so (ARM64)
-        if: ${{ matrix.cross }}
-        run: |
-          OPENSSL_ARM64="${RUNNER_TEMP}/openssl-linux-arm64"
-          cmake -S . -B build-linux-arm64 \
-            -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_SYSTEM_NAME=Linux \
-            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
-            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
-            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
-            -DCMAKE_FIND_ROOT_PATH="${OPENSSL_ARM64}" \
-            -DOPENSSL_ROOT_DIR="${OPENSSL_ARM64}" \
-            -DOPENSSL_INCLUDE_DIR="${OPENSSL_ARM64}/include" \
-            -DOPENSSL_CRYPTO_LIBRARY="${OPENSSL_ARM64}/lib/libcrypto.a" \
-            -DOPENSSL_SSL_LIBRARY="${OPENSSL_ARM64}/lib/libssl.a" \
-            -DDC_UNITY_STATIC_RUNTIME=ON \
-            -DDC_UNITY_STATIC_OPENSSL=ON \
-            -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON \
-            -DDC_UNITY_ENABLE_MEDIA="${ENABLE_MEDIA}"
-          cmake --build build-linux-arm64 --target datachannel --parallel
+          cmake --build "build-linux-${{ matrix.arch }}" --target datachannel --parallel
 
       - name: Strip and verify dependencies & symbol visibility
         run: |
@@ -654,6 +769,7 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: build-linux-${{ matrix.arch }}/artifacts/libdatachannel.so
+          retention-days: 1
           if-no-files-found: error
 
   # ===========================================================================
@@ -718,7 +834,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/openssl-macos-universal
-          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-macos-universal-min11-privateetcssl-sdk${{ steps.macos-sdk.outputs.sdk_ver }}-v1
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-macos-universal-min11-privateetcssl-sdk${{ steps.macos-sdk.outputs.sdk_ver }}-min-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
 
       - name: Build Universal static OpenSSL (arm64 + x86_64)
         if: steps.cache-openssl-macos.outputs.cache-hit != 'true'
@@ -740,16 +856,21 @@ jobs:
             rm -rf "src-${ARCH}"
             cp -R "openssl-${OPENSSL_VERSION}" "src-${ARCH}"
             pushd "src-${ARCH}"
-            ./Configure "$TARGET" no-shared no-tests no-apps no-docs -mmacosx-version-min=11.0 --prefix="$WORK/install-${ARCH}" --openssldir=/private/etc/ssl
+            # shellcheck disable=SC2086
+            ./Configure "$TARGET" ${OPENSSL_MINIMAL_FLAGS} \
+              -mmacosx-version-min=11.0 -ffunction-sections -fdata-sections -fvisibility=hidden \
+              "-ffile-prefix-map=${WORK}=." \
+              --prefix=/usr --openssldir=/private/etc/ssl --libdir=lib
             make -j"$NCPU" build_libs
-            make install_dev
+            rm -rf "$WORK/stage-${ARCH}"
+            make DESTDIR="$WORK/stage-${ARCH}" install_dev
             popd
           done
 
           rm -rf "$OUT/include"
-          cp -R "$WORK/install-arm64/include" "$OUT/include"
-          lipo -create "$WORK/install-arm64/lib/libssl.a" "$WORK/install-x86_64/lib/libssl.a" -output "$OUT/lib/libssl.a"
-          lipo -create "$WORK/install-arm64/lib/libcrypto.a" "$WORK/install-x86_64/lib/libcrypto.a" -output "$OUT/lib/libcrypto.a"
+          cp -R "$WORK/stage-arm64/usr/include" "$OUT/include"
+          lipo -create "$WORK/stage-arm64/usr/lib/libssl.a" "$WORK/stage-x86_64/usr/lib/libssl.a" -output "$OUT/lib/libssl.a"
+          lipo -create "$WORK/stage-arm64/usr/lib/libcrypto.a" "$WORK/stage-x86_64/usr/lib/libcrypto.a" -output "$OUT/lib/libcrypto.a"
 
       - name: Configure & build Universal libdatachannel.dylib
         run: |
@@ -808,6 +929,7 @@ jobs:
         with:
           name: datachannel-macos
           path: build-macos/artifacts/libdatachannel.dylib
+          retention-days: 1
           if-no-files-found: error
 
   # ===========================================================================
@@ -827,6 +949,7 @@ jobs:
             cmake_system: iOS
             sdk: iphoneos
             deployment_target: '13.0'
+            min_flag: '-mios-version-min=13.0'
             openssl_target: ios64-cross
             openssl_extra_flags: '-mios-version-min=13.0'
             artifact: datachannel-ios
@@ -836,6 +959,7 @@ jobs:
             cmake_system: tvOS
             sdk: appletvos
             deployment_target: '13.0'
+            min_flag: '-mtvos-version-min=13.0'
             openssl_target: tvos64-cross
             openssl_extra_flags: ''
             artifact: datachannel-tvos
@@ -845,6 +969,7 @@ jobs:
             cmake_system: visionOS
             sdk: xros
             deployment_target: '1.0'
+            min_flag: '-target arm64-apple-xros1.0'
             openssl_target: visionos64-cross
             openssl_extra_flags: ''
             artifact: datachannel-visionos
@@ -903,7 +1028,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/openssl-${{ matrix.slug }}-arm64
-          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-${{ matrix.slug }}-arm64-min${{ matrix.deployment_target }}-sdk${{ steps.apple-sdk.outputs.sdk_ver }}-v1-${{ hashFiles('cmake/openssl/*.conf') }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-${{ matrix.slug }}-arm64-min${{ matrix.deployment_target }}-sdk${{ steps.apple-sdk.outputs.sdk_ver }}-min-v2-${{ hashFiles('cmake/openssl/*.conf', '.github/workflows/build-runtime.yml') }}
 
       - name: Build static OpenSSL for ${{ matrix.platform }} arm64
         if: steps.cache-openssl-apple.outputs.cache-hit != 'true'
@@ -927,9 +1052,18 @@ jobs:
           export CROSS_SDK="$(basename "$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-path)")"
           export CC="$(xcrun --sdk ${{ matrix.sdk }} -f clang)"
 
-          ./Configure "${{ matrix.openssl_target }}" no-shared no-tests no-apps no-docs ${{ matrix.openssl_extra_flags }} --prefix="$OUT"
+          # shellcheck disable=SC2086
+          ./Configure "${{ matrix.openssl_target }}" ${OPENSSL_MINIMAL_FLAGS} \
+            ${{ matrix.openssl_extra_flags }} \
+            -ffunction-sections -fdata-sections -fvisibility=hidden -fno-common \
+            "-ffile-prefix-map=${WORK}=." \
+            --prefix=/usr --openssldir=/etc/ssl --libdir=lib
           make -j"$NCPU" build_libs
-          make install_dev
+          STAGE="${WORK}/stage"
+          rm -rf "$STAGE" "$OUT"
+          mkdir -p "$STAGE" "$OUT"
+          make DESTDIR="$STAGE" install_dev
+          mv "$STAGE/usr/"* "$OUT/"
 
       - name: Configure & build static libdatachannel for ${{ matrix.platform }} arm64
         run: |
@@ -996,6 +1130,7 @@ jobs:
             "${DEP_LIBS[@]}" \
             -o "${DIST_DIR}/datachannel-merged.o"
 
+          xcrun --sdk "${{ matrix.sdk }}" strip -x "${DIST_DIR}/datachannel-merged.o"
           libtool -static -o "${DIST_DIR}/libdatachannel.a" "${DIST_DIR}/datachannel-merged.o"
           rm -f "${DIST_DIR}/datachannel-merged.o"
 
@@ -1012,11 +1147,22 @@ jobs:
             exit 1
           fi
 
+          # Verify stripped static archive test-links cleanly into an arm64 binary with -Wl,-dead_strip
+          cat > "${DIST_DIR}/dummy_link.c" <<'EOF'
+          extern int rtcCreatePeerConnection(const void *config);
+          int main(void) { return rtcCreatePeerConnection(0); }
+          EOF
+          xcrun --sdk "${{ matrix.sdk }}" clang -arch arm64 -isysroot "$SDK_PATH" ${{ matrix.min_flag }} \
+            -Wl,-dead_strip "${DIST_DIR}/dummy_link.c" "${DIST_DIR}/libdatachannel.a" \
+            -lc++ -framework Security -framework CoreFoundation -o "${DIST_DIR}/dummy_link"
+          rm -f "${DIST_DIR}/dummy_link.c" "${DIST_DIR}/dummy_link"
+
       - name: Upload ${{ matrix.platform }} arm64 static library
         uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.artifact }}
           path: dist-${{ matrix.slug }}/libdatachannel.a
+          retention-days: 1
           if-no-files-found: error
 
   # ===========================================================================
@@ -1029,13 +1175,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - abi: arm64-v8a
-            openssl_target: android-arm64
-          - abi: armeabi-v7a
-            openssl_target: android-arm
-          - abi: x86_64
-            openssl_target: android-x86_64
+        include: ${{ fromJson(format('{0}', inputs.include_legacy_32bit) != 'false' && '[{"abi":"arm64-v8a","openssl_target":"android-arm64"},{"abi":"armeabi-v7a","openssl_target":"android-arm"},{"abi":"x86_64","openssl_target":"android-x86_64"}]' || '[{"abi":"arm64-v8a","openssl_target":"android-arm64"},{"abi":"x86_64","openssl_target":"android-x86_64"}]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -1117,7 +1257,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/openssl-android-${{ matrix.abi }}
-          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-android-${{ matrix.abi }}-api${{ env.ANDROID_API_LEVEL }}-ndk${{ steps.android-ndk.outputs.ndk_ver }}-v1
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-android-${{ matrix.abi }}-api${{ env.ANDROID_API_LEVEL }}-ndk${{ steps.android-ndk.outputs.ndk_ver }}-min-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
 
       - name: Build static OpenSSL for Android ${{ matrix.abi }}
         if: steps.cache-openssl-android.outputs.cache-hit != 'true'
@@ -1134,12 +1274,19 @@ jobs:
           cd "openssl-${OPENSSL_VERSION}"
 
           export PATH="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin:${PATH}"
+          # shellcheck disable=SC2086
           ./Configure "${{ matrix.openssl_target }}" \
             "-D__ANDROID_API__=${ANDROID_API_LEVEL}" \
-            no-shared no-tests no-apps no-docs -fPIC \
-            --prefix="$OUT" --libdir=lib
+            ${OPENSSL_MINIMAL_FLAGS} \
+            -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden \
+            "-ffile-prefix-map=${WORK}=." \
+            --prefix=/usr --openssldir=/etc/ssl --libdir=lib
           make -j"$(nproc)" build_libs
-          make install_dev
+          STAGE="${WORK}/stage"
+          rm -rf "$STAGE" "$OUT"
+          mkdir -p "$STAGE" "$OUT"
+          make DESTDIR="$STAGE" install_dev
+          mv "$STAGE/usr/"* "$OUT/"
 
       - name: Configure & build libdatachannel.so for Android ${{ matrix.abi }}
         run: |
@@ -1200,6 +1347,7 @@ jobs:
         with:
           name: datachannel-android-${{ matrix.abi }}
           path: build-android-${{ matrix.abi }}/artifacts/libdatachannel.so
+          retention-days: 1
           if-no-files-found: error
 
   # ===========================================================================
@@ -1232,6 +1380,7 @@ jobs:
           name: datachannel-win-x64
           path: runtime-staging/Windows/x86_64
       - uses: actions/download-artifact@v7
+        if: env.INCLUDE_LEGACY_32BIT == 'true'
         with:
           name: datachannel-win-x86
           path: runtime-staging/Windows/x86
@@ -1250,6 +1399,7 @@ jobs:
           name: datachannel-uwp-arm64
           path: runtime-staging/UWP/arm64
       - uses: actions/download-artifact@v7
+        if: env.INCLUDE_LEGACY_32BIT == 'true'
         with:
           name: datachannel-uwp-x86
           path: runtime-staging/UWP/x86
@@ -1290,6 +1440,7 @@ jobs:
           name: datachannel-android-arm64-v8a
           path: runtime-staging/Android/libs/arm64-v8a
       - uses: actions/download-artifact@v7
+        if: env.INCLUDE_LEGACY_32BIT == 'true'
         with:
           name: datachannel-android-armeabi-v7a
           path: runtime-staging/Android/libs/armeabi-v7a
@@ -1320,7 +1471,7 @@ jobs:
             cp -R "runtime-staging/${folder_name}" "$tmpdir/"
             cp LICENSE "$tmpdir/DataChannelNotices/libdatachannel-MPL-2.0.txt"
             cp "Third-Party Notices.txt" "$tmpdir/DataChannelNotices/libdatachannel-Third-Party-Notices.txt"
-            (cd "$tmpdir" && zip -r -9 "../runtime-dist/${archive_name}" .)
+            (cd "$tmpdir" && zip -r -9 -X "../runtime-dist/${archive_name}" .)
             rm -rf "$tmpdir"
           }
 
@@ -1337,7 +1488,7 @@ jobs:
           mkdir -p runtime-staging/DataChannelNotices
           cp LICENSE runtime-staging/DataChannelNotices/libdatachannel-MPL-2.0.txt
           cp "Third-Party Notices.txt" runtime-staging/DataChannelNotices/libdatachannel-Third-Party-Notices.txt
-          (cd runtime-staging && zip -r -9 "../runtime-dist/datachannel-runtime-all.zip" .)
+          (cd runtime-staging && zip -r -9 -X "../runtime-dist/datachannel-runtime-all.zip" .)
 
           (cd runtime-dist && sha256sum *.zip > checksums.sha256)
 
@@ -1354,6 +1505,7 @@ jobs:
         with:
           name: libdatachannel-runtime-archives
           path: runtime-dist/
+          retention-days: 5
           if-no-files-found: error
 
       - name: Publish GitHub Release (on v* tags or explicit publish_release_tag)
