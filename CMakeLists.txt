@@ -220,9 +220,14 @@ elseif(WIN32)
 elseif(DC_UNITY_APPLE_EMBEDDED)
     # Static archive for Unity iOS / tvOS / visionOS ([DllImport("__Internal")]);
     # CI merges libdatachannel.a + libjuice + libusrsctp + libsrtp2 (when enabled) + libssl.a + libcrypto.a via libtool.
+    # Link Security and CoreFoundation for native SecTrust OS Root CA verification on wss://.
     set_target_properties(datachannel PROPERTIES
         VERSION ""
         SOVERSION ""
+    )
+    target_link_libraries(datachannel PRIVATE
+        "-framework Security"
+        "-framework CoreFoundation"
     )
 elseif(APPLE)
     # macOS Universal 2 dylib with @loader_path install name and rtc*-only symbol visibility.

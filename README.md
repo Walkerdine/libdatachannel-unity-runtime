@@ -6,8 +6,8 @@ Public MPL-2.0 source patches and GitHub Actions release pipeline building preco
 - **UWP / HoloLens 2:** `x86_64`, `arm64`, `x86` (`datachannel.dll` — WACK-safe `/MD`, zero-config OS trust engine Root CAs via `WindowsApp.lib` `CertGetCertificateChain` + custom `caCertificatePemFile` support)
 - **Linux Desktop, Steam Deck, Server & Editor:** `x86_64`, `arm64` (`libdatachannel.so` — static OpenSSL with `--openssldir=/etc/ssl` on ARM64 + cross-distro Root CA probe)
 - **macOS Universal 2 & Editor (Apple Silicon + Intel):** `arm64` + `x86_64` (`libdatachannel.dylib` — ad-hoc `codesign` after `strip -x`, static OpenSSL `--openssldir=/private/etc/ssl` + Root CA fallback)
-- **iOS / tvOS / visionOS:** `arm64` static libraries (`libdatachannel.a`, `__Internal`)
-- **Android / Meta Quest / Pico XR:** `arm64-v8a`, `armeabi-v7a`, `x86_64` (`libdatachannel.so`, 16 KB page-aligned)
+- **iOS / tvOS / visionOS:** `arm64` static libraries (`libdatachannel.a`, `__Internal` — native Apple `SecTrust` OS Root CA verification via `Security` + `CoreFoundation` frameworks)
+- **Android / Meta Quest / Pico XR:** `arm64-v8a`, `armeabi-v7a`, `x86_64` (`libdatachannel.so` — 16 KB page-aligned, zero-JNI cached Conscrypt APEX / system `cacerts` OS Root CA verification)
 
 ## Licensing & MPL-2.0 Compliance
 

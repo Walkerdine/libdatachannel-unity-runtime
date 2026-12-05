@@ -1,5 +1,5 @@
 diff --git a/include/rtc/rtc.h b/include/rtc/rtc.h
-index d3f3e4db..e62e92da 100644
+index d3f3e4d..e62e92d 100644
 --- a/include/rtc/rtc.h
 +++ b/include/rtc/rtc.h
 @@ -527,6 +527,7 @@ typedef struct {
@@ -11,7 +11,7 @@ index d3f3e4db..e62e92da 100644
  
  RTC_C_EXPORT int rtcCreateWebSocket(const char *url); // returns ws id
 diff --git a/src/capi.cpp b/src/capi.cpp
-index f3385b47..a4ea80a0 100644
+index f3385b4..a4ea80a 100644
 --- a/src/capi.cpp
 +++ b/src/capi.cpp
 @@ -1827,6 +1827,9 @@ int rtcCreateWebSocketEx(const char *url, const rtcWsConfiguration *config) {
@@ -25,15 +25,19 @@ index f3385b47..a4ea80a0 100644
  		webSocket->open(url);
  		return emplaceWebSocket(webSocket);
 diff --git a/src/impl/verifiedtlstransport.cpp b/src/impl/verifiedtlstransport.cpp
-index cc098174..3802bf1b 100644
+index cc09817..e03bc00 100644
 --- a/src/impl/verifiedtlstransport.cpp
 +++ b/src/impl/verifiedtlstransport.cpp
-@@ -6,15 +6,425 @@
+@@ -6,15 +6,857 @@
   * file, You can obtain one at https://mozilla.org/MPL/2.0/.
   */
  
 +#if defined(_WIN32) && !defined(CERT_CHAIN_PARA_HAS_EXTRA_FIELDS)
 +#define CERT_CHAIN_PARA_HAS_EXTRA_FIELDS
++#endif
++
++#if defined(__APPLE__) && !defined(__ASSERT_MACROS_DEFINE_VERSIONS_WITHOUT_UNDERSCORES)
++#define __ASSERT_MACROS_DEFINE_VERSIONS_WITHOUT_UNDERSCORES 0
 +#endif
 +
  #include "verifiedtlstransport.hpp"
@@ -67,8 +71,32 @@ index cc098174..3802bf1b 100644
 +#define DC_UNITY_MACOS_ROOT_CA 1
 +#include <cstdlib>
 +#include <unistd.h>
++#elif defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
++#define DC_UNITY_APPLE_EMBEDDED_ROOT_CA 1
++#include <CoreFoundation/CoreFoundation.h>
++#include <Security/Security.h>
++#ifdef check
++#undef check
 +#endif
-+#elif defined(__linux__) && !defined(__ANDROID__) && !USE_GNUTLS && !USE_MBEDTLS
++#include <openssl/x509_vfy.h>
++#include <climits>
++#include <cstring>
++#include <memory>
++#include <string>
++#endif
++#elif defined(__ANDROID__) && !USE_GNUTLS && !USE_MBEDTLS
++#define DC_UNITY_ANDROID_ROOT_CA 1
++#include <openssl/x509v3.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <dirent.h>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <sys/stat.h>
++#include <vector>
++#elif defined(__linux__) && !USE_GNUTLS && !USE_MBEDTLS
 +#define DC_UNITY_LINUX_ROOT_CA 1
 +#include <cstdlib>
 +#include <unistd.h>
@@ -80,32 +108,8 @@ index cc098174..3802bf1b 100644
  
  static const string PemBeginCertificateTag = "-----BEGIN CERTIFICATE-----";
  
-+#ifdef DC_UNITY_WIN32_ROOT_CA
++#if defined(DC_UNITY_WIN32_ROOT_CA) || defined(DC_UNITY_APPLE_EMBEDDED_ROOT_CA)
 +namespace {
-+
-+struct CertStoreDeleter {
-+	void operator()(void *store) const noexcept {
-+		if (store)
-+			CertCloseStore(static_cast<HCERTSTORE>(store), 0);
-+	}
-+};
-+using UniqueCertStore = std::unique_ptr<void, CertStoreDeleter>;
-+
-+struct CertContextDeleter {
-+	void operator()(const CERT_CONTEXT *ctx) const noexcept {
-+		if (ctx)
-+			CertFreeCertificateContext(ctx);
-+	}
-+};
-+using UniqueCertContext = std::unique_ptr<const CERT_CONTEXT, CertContextDeleter>;
-+
-+struct CertChainDeleter {
-+	void operator()(const CERT_CHAIN_CONTEXT *chain) const noexcept {
-+		if (chain)
-+			CertFreeCertificateChain(chain);
-+	}
-+};
-+using UniqueCertChain = std::unique_ptr<const CERT_CHAIN_CONTEXT, CertChainDeleter>;
 +
 +struct OpenSslBufDeleter {
 +	void operator()(unsigned char *ptr) const noexcept {
@@ -134,11 +138,8 @@ index cc098174..3802bf1b 100644
 +	return UniqueOpenSslBuf(der);
 +}
 +
-+static std::string normalizeHostForTls(const optional<string> *optHost) {
-+	if (!optHost || !optHost->has_value())
-+		return {};
-+
-+	std::string host = **optHost;
++static std::string normalizeHostString(const std::string &rawHost) {
++	std::string host = rawHost;
 +	if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
 +		host = host.substr(1, host.size() - 2);
 +	}
@@ -153,6 +154,42 @@ index cc098174..3802bf1b 100644
 +		}
 +	}
 +	return host;
++}
++
++} // namespace
++#endif
++
++#ifdef DC_UNITY_WIN32_ROOT_CA
++namespace {
++
++struct CertStoreDeleter {
++	void operator()(void *store) const noexcept {
++		if (store)
++			CertCloseStore(static_cast<HCERTSTORE>(store), 0);
++	}
++};
++using UniqueCertStore = std::unique_ptr<void, CertStoreDeleter>;
++
++struct CertContextDeleter {
++	void operator()(const CERT_CONTEXT *ctx) const noexcept {
++		if (ctx)
++			CertFreeCertificateContext(ctx);
++	}
++};
++using UniqueCertContext = std::unique_ptr<const CERT_CONTEXT, CertContextDeleter>;
++
++struct CertChainDeleter {
++	void operator()(const CERT_CHAIN_CONTEXT *chain) const noexcept {
++		if (chain)
++			CertFreeCertificateChain(chain);
++	}
++};
++using UniqueCertChain = std::unique_ptr<const CERT_CHAIN_CONTEXT, CertChainDeleter>;
++
++static std::string normalizeHostForTls(const optional<string> *optHost) {
++	if (!optHost || !optHost->has_value())
++		return {};
++	return normalizeHostString(**optHost);
 +}
 +
 +static int mapWindowsCertPolicyError(DWORD dwError) noexcept {
@@ -361,6 +398,212 @@ index cc098174..3802bf1b 100644
 +}
 +
 +} // namespace
++#elif defined(DC_UNITY_APPLE_EMBEDDED_ROOT_CA)
++namespace {
++
++template <typename T> class CFRef {
++public:
++	CFRef() noexcept = default;
++	explicit CFRef(T ref) noexcept : mRef(ref) {}
++	~CFRef() noexcept { reset(); }
++
++	CFRef(const CFRef &) = delete;
++	CFRef &operator=(const CFRef &) = delete;
++
++	CFRef(CFRef &&other) noexcept : mRef(other.mRef) { other.mRef = nullptr; }
++	CFRef &operator=(CFRef &&other) noexcept {
++		if (this != &other) {
++			reset();
++			mRef = other.mRef;
++			other.mRef = nullptr;
++		}
++		return *this;
++	}
++
++	void reset(T ref = nullptr) noexcept {
++		if (mRef != ref) {
++			if (mRef != nullptr)
++				CFRelease(mRef);
++			mRef = ref;
++		}
++	}
++
++	T *put() noexcept {
++		reset();
++		return &mRef;
++	}
++
++	T get() const noexcept { return mRef; }
++	explicit operator bool() const noexcept { return mRef != nullptr; }
++
++private:
++	T mRef = nullptr;
++};
++
++static CFRef<SecCertificateRef> x509ToSecCertificate(X509 *cert) noexcept {
++	int derLen = 0;
++	UniqueOpenSslBuf der = encodeX509Der(cert, derLen);
++	if (!der || derLen <= 0)
++		return {};
++
++	CFRef<CFDataRef> data(
++	    CFDataCreate(kCFAllocatorDefault, der.get(), static_cast<CFIndex>(derLen)));
++	if (!data)
++		return {};
++
++	return CFRef<SecCertificateRef>(SecCertificateCreateWithData(kCFAllocatorDefault, data.get()));
++}
++
++static std::string resolvePeerHostForApple(X509_STORE_CTX *storeCtx, void *arg) {
++	const char *rawHost = nullptr;
++	const int sslExIdx = SSL_get_ex_data_X509_STORE_CTX_idx();
++	if (sslExIdx >= 0) {
++		if (SSL *ssl = static_cast<SSL *>(X509_STORE_CTX_get_ex_data(storeCtx, sslExIdx))) {
++			rawHost = SSL_get0_peername(ssl);
++			if (!rawHost || rawHost[0] == '\0')
++				rawHost = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
++#if OPENSSL_VERSION_NUMBER >= 0x30000000L
++			if (!rawHost || rawHost[0] == '\0') {
++				if (X509_VERIFY_PARAM *param = SSL_get0_param(ssl))
++					rawHost = X509_VERIFY_PARAM_get0_host(param, 0);
++			}
++#endif
++		}
++	}
++
++	if (rawHost && rawHost[0] != '\0')
++		return normalizeHostString(rawHost);
++
++	if (arg != nullptr) {
++		const auto *optHost = static_cast<const optional<string> *>(arg);
++		if (optHost && optHost->has_value() && !(*optHost)->empty())
++			return normalizeHostString(**optHost);
++	}
++
++	return {};
++}
++
++static int appleCertVerifyCallback(X509_STORE_CTX *storeCtx, void *arg) {
++	if (!storeCtx)
++		return 0;
++
++	try {
++		X509 *leaf = X509_STORE_CTX_get0_cert(storeCtx);
++		if (!leaf) {
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT);
++			return 0;
++		}
++
++		CFRef<SecCertificateRef> leafCert = x509ToSecCertificate(leaf);
++		if (!leafCert) {
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY);
++			return 0;
++		}
++
++		CFRef<CFMutableArrayRef> certArray(
++		    CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks));
++		if (!certArray) {
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_OUT_OF_MEM);
++			return 0;
++		}
++		CFArrayAppendValue(certArray.get(), leafCert.get());
++
++		STACK_OF(X509) *untrusted = X509_STORE_CTX_get0_untrusted(storeCtx);
++		if (untrusted) {
++			const int count = sk_X509_num(untrusted);
++			for (int i = 0; i < count; ++i) {
++				X509 *cert = sk_X509_value(untrusted, i);
++				if (!cert || cert == leaf)
++					continue;
++				ERR_set_mark();
++				const int cmp = X509_cmp(cert, leaf);
++				ERR_pop_to_mark();
++				if (cmp == 0)
++					continue;
++				CFRef<SecCertificateRef> interCert = x509ToSecCertificate(cert);
++				if (!interCert) {
++					PLOG_DEBUG << "Skipping unparseable intermediate certificate #" << i;
++					continue;
++				}
++				CFArrayAppendValue(certArray.get(), interCert.get());
++			}
++		}
++
++		const std::string host = resolvePeerHostForApple(storeCtx, arg);
++		if (host.empty() || host.find('\0') != std::string::npos ||
++		    host.size() > static_cast<size_t>(INT_MAX)) {
++			PLOG_WARNING << "Apple TLS certificate verification failed: missing or invalid hostname";
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
++			return 0;
++		}
++
++		CFRef<CFStringRef> cfHost(CFStringCreateWithBytes(
++		    kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(host.data()),
++		    static_cast<CFIndex>(host.size()), kCFStringEncodingUTF8, false));
++		if (!cfHost) {
++			PLOG_WARNING << "Apple TLS certificate verification failed: invalid UTF-8 hostname";
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
++			return 0;
++		}
++
++		CFRef<SecPolicyRef> policy(SecPolicyCreateSSL(true, cfHost.get()));
++		if (!policy) {
++			PLOG_WARNING << "SecPolicyCreateSSL failed";
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
++			return 0;
++		}
++
++		CFRef<SecTrustRef> trust;
++		const OSStatus trustStatus =
++		    SecTrustCreateWithCertificates(certArray.get(), policy.get(), trust.put());
++		if (trustStatus != errSecSuccess || !trust) {
++			PLOG_WARNING << "SecTrustCreateWithCertificates failed (status="
++			             << static_cast<long>(trustStatus) << ")";
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
++			return 0;
++		}
++
++		CFRef<CFErrorRef> cfError;
++		const bool ok = SecTrustEvaluateWithError(trust.get(), cfError.put());
++		if (!ok) {
++			std::string errDesc;
++			if (cfError) {
++				CFRef<CFStringRef> desc(CFErrorCopyDescription(cfError.get()));
++				if (desc) {
++					const CFIndex len = CFStringGetLength(desc.get());
++					const CFIndex maxBytes =
++					    CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8);
++					if (maxBytes >= 0 && maxBytes < 65536) {
++						const CFIndex maxSize = maxBytes + 1;
++						std::string buf(static_cast<size_t>(maxSize), '\0');
++						if (CFStringGetCString(desc.get(), buf.data(), maxSize,
++						                       kCFStringEncodingUTF8)) {
++							buf.resize(std::strlen(buf.c_str()));
++							errDesc = std::move(buf);
++						}
++					}
++				}
++			}
++			PLOG_WARNING << "Apple TLS certificate verification failed (host=" << host
++			             << (errDesc.empty() ? "" : ", error=" + errDesc) << ")";
++			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
++			return 0;
++		}
++
++		X509_STORE_CTX_set_error(storeCtx, X509_V_OK);
++		return 1;
++	} catch (const std::exception &e) {
++		PLOG_ERROR << "Apple TLS certificate verification exception: " << e.what();
++		X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
++		return 0;
++	} catch (...) {
++		PLOG_ERROR << "Unknown exception in Apple TLS certificate verification";
++		X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
++		return 0;
++	}
++}
++
++} // namespace
 +#elif defined(DC_UNITY_MACOS_ROOT_CA)
 +namespace {
 +
@@ -396,6 +639,195 @@ index cc098174..3802bf1b 100644
 +			return;
 +		}
 +		ERR_pop_to_mark();
++	}
++}
++
++} // namespace
++#elif defined(DC_UNITY_ANDROID_ROOT_CA)
++namespace {
++
++struct DirDeleter {
++	void operator()(DIR *dir) const noexcept {
++		if (dir)
++			closedir(dir);
++	}
++};
++using UniqueDir = std::unique_ptr<DIR, DirDeleter>;
++
++struct FileDeleter {
++	void operator()(std::FILE *fp) const noexcept {
++		if (fp)
++			std::fclose(fp);
++	}
++};
++using UniqueFile = std::unique_ptr<std::FILE, FileDeleter>;
++
++struct BioDeleter {
++	void operator()(BIO *bio) const noexcept {
++		if (bio)
++			BIO_free(bio);
++	}
++};
++using UniqueBio = std::unique_ptr<BIO, BioDeleter>;
++
++struct X509Deleter {
++	void operator()(X509 *cert) const noexcept {
++		if (cert)
++			X509_free(cert);
++	}
++};
++using UniqueX509 = std::unique_ptr<X509, X509Deleter>;
++
++static void prewarmAndAppendAndroidCert(UniqueX509 cert, std::vector<X509 *> &outCerts) {
++	// Pre-populate OpenSSL's lazy X509v3 extension and X509_NAME canonical caches once while
++	// single-threaded inside std::call_once before concurrent multi-threaded X509_STORE_add_cert use.
++	(void)X509_check_purpose(cert.get(), -1, 0);
++	(void)X509_subject_name_hash(cert.get());
++	(void)X509_issuer_name_hash(cert.get());
++	ERR_clear_error();
++	outCerts.push_back(cert.get());
++	cert.release();
++}
++
++static size_t loadAndroidCertsFromDir(const std::string &dirPath, std::vector<X509 *> &outCerts) {
++	constexpr size_t kMaxCertFileSize = 131072;
++
++	UniqueDir dir(opendir(dirPath.c_str()));
++	if (!dir)
++		return 0;
++
++	size_t loadedTotal = 0;
++	while (const struct dirent *entry = readdir(dir.get())) {
++		if (!entry->d_name[0] || std::strcmp(entry->d_name, ".") == 0 ||
++		    std::strcmp(entry->d_name, "..") == 0) {
++			continue;
++		}
++
++		std::string fullPath = dirPath;
++		if (!fullPath.empty() && fullPath.back() != '/')
++			fullPath.push_back('/');
++		fullPath += entry->d_name;
++
++		// Do not filter on entry->d_type (reports DT_UNKNOWN on Android 15+ bind mounts).
++		struct stat st = {};
++		if (stat(fullPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
++			continue;
++		if (st.st_size <= 0 || st.st_size > static_cast<decltype(st.st_size)>(kMaxCertFileSize))
++			continue;
++
++		UniqueFile fp(std::fopen(fullPath.c_str(), "rb"));
++		if (!fp)
++			continue;
++
++		std::vector<unsigned char> buf;
++		buf.reserve(static_cast<size_t>(st.st_size));
++		unsigned char chunk[4096];
++		size_t n = 0;
++		bool oversized = false;
++		while ((n = std::fread(chunk, 1, sizeof(chunk), fp.get())) > 0) {
++			if (buf.size() + n > kMaxCertFileSize) {
++				oversized = true;
++				break;
++			}
++			buf.insert(buf.end(), chunk, chunk + n);
++		}
++		if (oversized || std::ferror(fp.get()) || buf.empty())
++			continue;
++
++		UniqueBio bio(BIO_new_mem_buf(buf.data(), static_cast<int>(buf.size())));
++		if (!bio) {
++			ERR_clear_error();
++			continue;
++		}
++
++		size_t loadedFromFile = 0;
++		while (X509 *cert = PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr)) {
++			prewarmAndAppendAndroidCert(UniqueX509(cert), outCerts);
++			++loadedFromFile;
++		}
++		ERR_clear_error();
++
++		// Only attempt DER fallback when PEM extraction yielded 0 certificates
++		// (Android <hash>.0 files often include human-readable text after -----END CERTIFICATE-----).
++		if (loadedFromFile == 0) {
++			if (BIO_reset(bio.get()) == 1) {
++				if (X509 *derCert = d2i_X509_bio(bio.get(), nullptr)) {
++					prewarmAndAppendAndroidCert(UniqueX509(derCert), outCerts);
++					++loadedFromFile;
++				}
++			}
++			ERR_clear_error();
++		}
++
++		loadedTotal += loadedFromFile;
++	}
++
++	return loadedTotal;
++}
++
++static const std::vector<X509 *> &getCachedAndroidRootCerts() {
++	static std::once_flag sOnce;
++	static std::vector<X509 *> *sCerts = nullptr;
++	std::call_once(sOnce, []() {
++		// Immortal heap cache avoids static-destructor races with background worker threads at exit.
++		auto *certs = new std::vector<X509 *>();
++		try {
++			// Scan Conscrypt Mainline APEX store first (Android 14+). Never merge /system onto
++			// a non-empty APEX store so Mainline-revoked CAs are never resurrected.
++			constexpr const char *kConscryptCaDir = "/apex/com.android.conscrypt/cacerts";
++			constexpr const char *kDefaultSystemCaDir = "/system/etc/security/cacerts";
++
++			const size_t apexCount = loadAndroidCertsFromDir(kConscryptCaDir, *certs);
++			if (apexCount > 0) {
++				PLOG_DEBUG << "Loaded " << apexCount << " Android root CA certificates from "
++				           << kConscryptCaDir;
++			} else {
++				const char *androidRoot = std::getenv("ANDROID_ROOT");
++				std::string fallbackDir = kDefaultSystemCaDir;
++				if (androidRoot && androidRoot[0] != '\0') {
++					std::string root(androidRoot);
++					while (root.size() > 1 && root.back() == '/')
++						root.pop_back();
++					fallbackDir = (root == "/") ? "/etc/security/cacerts"
++					                            : (root + "/etc/security/cacerts");
++				}
++
++				size_t sysCount = loadAndroidCertsFromDir(fallbackDir, *certs);
++				if (sysCount == 0 && fallbackDir != kDefaultSystemCaDir) {
++					fallbackDir = kDefaultSystemCaDir;
++					sysCount = loadAndroidCertsFromDir(fallbackDir, *certs);
++				}
++
++				if (sysCount > 0) {
++					PLOG_DEBUG << "Loaded " << sysCount << " Android root CA certificates from "
++					           << fallbackDir;
++				} else {
++					PLOG_WARNING << "No Android system root CA certificates found";
++				}
++			}
++		} catch (const std::exception &e) {
++			PLOG_WARNING << "Failed to load Android system root CA certificates: " << e.what();
++		} catch (...) {
++			PLOG_WARNING << "Unknown error loading Android system root CA certificates";
++		}
++		sCerts = certs;
++	});
++	return *sCerts;
++}
++
++static void loadAndroidRootCertificates(SSL_CTX *ctx) {
++	if (!ctx)
++		return;
++	X509_STORE *store = SSL_CTX_get_cert_store(ctx);
++	if (!store)
++		return;
++
++	const auto &certs = getCachedAndroidRootCerts();
++	for (X509 *cert : certs) {
++		if (!cert)
++			continue;
++		X509_STORE_add_cert(store, cert);
++		ERR_clear_error();
 +	}
 +}
 +
@@ -454,7 +886,7 @@ index cc098174..3802bf1b 100644
  VerifiedTlsTransport::VerifiedTlsTransport(
      variant<shared_ptr<TcpTransport>, shared_ptr<HttpProxyTransport>> lower, string host,
      certificate_ptr certificate, state_callback callback, [[maybe_unused]] optional<string> cacert)
-@@ -60,6 +470,23 @@ VerifiedTlsTransport::VerifiedTlsTransport(
+@@ -60,6 +902,35 @@ VerifiedTlsTransport::VerifiedTlsTransport(
  			}
  		}
  	}
@@ -466,9 +898,21 @@ index cc098174..3802bf1b 100644
 +		    mCtx, &windowsCertVerifyCallback,
 +		    static_cast<void *>(const_cast<optional<string> *>(&mHost)));
 +	}
++#elif defined(DC_UNITY_APPLE_EMBEDDED_ROOT_CA)
++	else {
++		// mHost was initialized from std::move(host) in TlsTransport's member initializer list
++		// and remains immutable until after SSL_free(mSsl) / SSL_CTX_free(mCtx) in ~TlsTransport().
++		SSL_CTX_set_cert_verify_callback(
++		    mCtx, &appleCertVerifyCallback,
++		    static_cast<void *>(const_cast<optional<string> *>(&mHost)));
++	}
 +#elif defined(DC_UNITY_MACOS_ROOT_CA)
 +	else {
 +		loadMacOsRootCertificates(mCtx);
++	}
++#elif defined(DC_UNITY_ANDROID_ROOT_CA)
++	else {
++		loadAndroidRootCertificates(mCtx);
 +	}
 +#elif defined(DC_UNITY_LINUX_ROOT_CA)
 +	else {
@@ -479,7 +923,7 @@ index cc098174..3802bf1b 100644
  	SSL_set_verify_depth(mSsl, 4);
  #endif
 diff --git a/src/impl/websocket.cpp b/src/impl/websocket.cpp
-index c0cffa92..0e268fdf 100644
+index c0cffa9..0e268fd 100644
 --- a/src/impl/websocket.cpp
 +++ b/src/impl/websocket.cpp
 @@ -385,9 +385,11 @@ shared_ptr<TlsTransport> WebSocket::initTlsTransport() {
