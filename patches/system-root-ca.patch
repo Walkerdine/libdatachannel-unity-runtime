@@ -25,10 +25,10 @@ index f3385b4..a4ea80a 100644
  		webSocket->open(url);
  		return emplaceWebSocket(webSocket);
 diff --git a/src/impl/verifiedtlstransport.cpp b/src/impl/verifiedtlstransport.cpp
-index cc09817..e03bc00 100644
+index cc09817..9f89432 100644
 --- a/src/impl/verifiedtlstransport.cpp
 +++ b/src/impl/verifiedtlstransport.cpp
-@@ -6,15 +6,857 @@
+@@ -6,15 +6,861 @@
   * file, You can obtain one at https://mozilla.org/MPL/2.0/.
   */
  
@@ -71,7 +71,9 @@ index cc09817..e03bc00 100644
 +#define DC_UNITY_MACOS_ROOT_CA 1
 +#include <cstdlib>
 +#include <unistd.h>
-+#elif defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
++#elif (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || \
++      (defined(TARGET_OS_TV) && TARGET_OS_TV) || \
++      (defined(TARGET_OS_VISION) && TARGET_OS_VISION)
 +#define DC_UNITY_APPLE_EMBEDDED_ROOT_CA 1
 +#include <CoreFoundation/CoreFoundation.h>
 +#include <Security/Security.h>
@@ -143,14 +145,16 @@ index cc09817..e03bc00 100644
 +	if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
 +		host = host.substr(1, host.size() - 2);
 +	}
-+	// Strip an IPv6 RFC 4007/6874 zone identifier only when host is an IPv6 literal
-+	// (at least two ':' characters, with '%' strictly after the last ':').
-+	const auto firstColon = host.find(':');
-+	if (firstColon != std::string::npos && host.find(':', firstColon + 1) != std::string::npos) {
-+		const auto lastColon = host.rfind(':');
-+		const auto pct = host.find('%');
-+		if (pct != std::string::npos && pct > lastColon) {
-+			host.resize(pct);
++	// Strip an IPv6 RFC 4007/6874 zone identifier only when the prefix before '%' is an
++	// IPv6 literal (at least two ':' characters before '%', regardless of ':' inside the zone ID).
++	const auto pct = host.find('%');
++	if (pct != std::string::npos) {
++		const auto firstColon = host.find(':');
++		if (firstColon != std::string::npos && firstColon < pct) {
++			const auto secondColon = host.find(':', firstColon + 1);
++			if (secondColon != std::string::npos && secondColon < pct) {
++				host.resize(pct);
++			}
 +		}
 +	}
 +	return host;
@@ -886,7 +890,7 @@ index cc09817..e03bc00 100644
  VerifiedTlsTransport::VerifiedTlsTransport(
      variant<shared_ptr<TcpTransport>, shared_ptr<HttpProxyTransport>> lower, string host,
      certificate_ptr certificate, state_callback callback, [[maybe_unused]] optional<string> cacert)
-@@ -60,6 +902,35 @@ VerifiedTlsTransport::VerifiedTlsTransport(
+@@ -60,6 +906,35 @@ VerifiedTlsTransport::VerifiedTlsTransport(
  			}
  		}
  	}
