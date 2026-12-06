@@ -467,19 +467,17 @@ elseif(DC_UNITY_APPLE_EMBEDDED)
     # Static archive for Unity iOS / tvOS / visionOS ([DllImport("__Internal")]);
     # CI merges libdatachannel.a + libjuice + libusrsctp + libsrtp2 (when enabled) + TLS libs via ld -r + libtool.
     # Link Security and CoreFoundation for native SecTrust OS Root CA verification on wss://.
-    set_target_properties(datachannel PROPERTIES
-        VERSION ""
-        SOVERSION ""
-    )
+    set_property(TARGET datachannel PROPERTY VERSION)
+    set_property(TARGET datachannel PROPERTY SOVERSION)
     target_link_libraries(datachannel PRIVATE
         "-framework Security"
         "-framework CoreFoundation"
     )
 elseif(APPLE)
     # macOS Universal 2 dylib with @loader_path install name and rtc*-only symbol visibility.
+    set_property(TARGET datachannel PROPERTY VERSION)
+    set_property(TARGET datachannel PROPERTY SOVERSION)
     set_target_properties(datachannel PROPERTIES
-        VERSION ""
-        SOVERSION ""
         INSTALL_NAME_DIR "@loader_path"
         BUILD_WITH_INSTALL_NAME_DIR ON
     )
@@ -502,9 +500,9 @@ elseif(APPLE)
 elseif(ANDROID)
     # Android shared plugin: c++_static STL, 16 KB page alignment (Android 15+ Google Play),
     # and rtc*-only symbol visibility via version script.
+    set_property(TARGET datachannel PROPERTY VERSION)
+    set_property(TARGET datachannel PROPERTY SOVERSION)
     set_target_properties(datachannel PROPERTIES
-        VERSION ""
-        SOVERSION ""
         NO_SONAME OFF
     )
     target_link_libraries(datachannel PRIVATE ${CMAKE_DL_LIBS} log)
@@ -526,9 +524,9 @@ elseif(ANDROID)
 elseif(UNIX)
     # Linux x64/arm64 shared plugin: unversioned libdatachannel.so, static libstdc++/libgcc,
     # and rtc*-only symbol visibility so static OpenSSL/Mbed TLS never collides with UnityPlayer.
+    set_property(TARGET datachannel PROPERTY VERSION)
+    set_property(TARGET datachannel PROPERTY SOVERSION)
     set_target_properties(datachannel PROPERTIES
-        VERSION ""
-        SOVERSION ""
         NO_SONAME OFF
     )
     if(DC_UNITY_STATIC_OPENSSL)

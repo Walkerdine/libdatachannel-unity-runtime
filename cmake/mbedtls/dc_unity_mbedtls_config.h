@@ -39,8 +39,9 @@
 #ifndef MBEDTLS_FS_IO
 #define MBEDTLS_FS_IO
 #endif
-#ifndef MBEDTLS_ERROR_C
-#define MBEDTLS_ERROR_C
+#undef MBEDTLS_ERROR_C
+#ifndef MBEDTLS_ERROR_STRERROR_DUMMY
+#define MBEDTLS_ERROR_STRERROR_DUMMY
 #endif
 
 /* --- Mandatory thread safety (PSA key slots, ctr_drbg reseeds, entropy) --- */
