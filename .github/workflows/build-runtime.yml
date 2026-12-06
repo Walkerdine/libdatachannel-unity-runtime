@@ -46,6 +46,12 @@ env:
     no-seed no-bf no-cast no-des no-rc2 no-rc4 no-idea no-md4 no-mdc2
     no-whirlpool no-rmd160 no-ssl3 no-tls1 no-tls1_1 no-dtls1 no-http
     no-apps no-docs no-tests no-filenames no-err no-ml-kem no-ml-dsa no-slh-dsa
+    no-dh no-dsa no-ec2m no-blake2 no-siv no-ocb no-argon2 no-scrypt no-cmac
+    no-siphash no-multiblock no-rfc3779 no-nextprotoneg no-comp no-ui-console
+    no-autoload-config no-autoerrinit no-cached-fetch no-default-thread-pool
+    no-ssl-trace no-capieng no-padlockeng
+  MBEDTLS_VERSION: '3.6.8'
+  MBEDTLS_SHA256: 'bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b'
   ANDROID_API_LEVEL: '24'
 
 jobs:
@@ -108,7 +114,7 @@ jobs:
               Write-Host "Applied patch $PatchRel -> $RepoDir."
             }
           }
-          foreach ($p in @('patches/system-root-ca.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch', 'patches/rtp-packetizer-fixes.patch')) {
+          foreach ($p in @('patches/system-root-ca.patch', 'patches/mbedtls-win32-threading.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch', 'patches/rtp-packetizer-fixes.patch')) {
             Apply-PatchIdempotent 'deps/libdatachannel' $p
           }
           if (-not (Test-Path 'deps/libdatachannel/deps/libjuice/src/conn_mux.c')) {
@@ -154,7 +160,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/openssl-win-${{ matrix.arch }}
-          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-win-${{ matrix.arch }}-min-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-win-${{ matrix.arch }}-tier1-v3-${{ hashFiles('.github/workflows/build-runtime.yml') }}
 
       - name: Build static OpenSSL ${{ env.OPENSSL_VERSION }} for Windows ${{ matrix.arch }}
         if: steps.cache-openssl-win.outputs.cache-hit != 'true'
@@ -225,9 +231,12 @@ jobs:
           & cmd.exe /c "`"$cfgBat`""
           if ($LASTEXITCODE -ne 0) { throw "OpenSSL Configure failed for Windows ${{ matrix.arch }}." }
 
-          # Strip /Zi /Fdossl_static.pdb so parallel jom builds never contend on mspdbsrv and static libs omit PDB paths.
+          # Strip /Zi /Fdossl_static.pdb so parallel jom builds never contend on mspdbsrv and static libs omit PDB paths,
+          # and switch OpenSSL C glue from /O2 to /O1 (preserving full-speed NASM/ARM64 crypto assembly).
           $mkPath = Join-Path $src "Makefile"
-          (Get-Content -Raw -Path $mkPath) -replace '/Zi\s+/Fd\S+\s*', '' | Set-Content -Path $mkPath -NoNewline
+          $mkText = (Get-Content -Raw -Path $mkPath) -replace '/Zi\s+/Fd\S+\s*', ''
+          $mkText = [regex]::Replace($mkText, '(?m)^((?:CNF_)?CFLAGS=.*)$', { param($m) $m.Value -replace '(?:^|(?<=\s))[-/]O2(?=\s|$)', '/O1' })
+          Set-Content -Path $mkPath -Value $mkText -NoNewline
 
           $buildBat = Join-Path $work "build-openssl.cmd"
           @(
@@ -261,6 +270,7 @@ jobs:
             "-DOPENSSL_SSL_LIBRARY=$ossl/lib/libssl.lib" `
             "-DDC_UNITY_STATIC_RUNTIME=ON" `
             "-DDC_UNITY_STATIC_OPENSSL=ON" `
+            "-DDC_UNITY_ENABLE_LTO=ON" `
             "-DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON" `
             "-DDC_UNITY_ENABLE_MEDIA=$env:ENABLE_MEDIA"
           if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
@@ -320,7 +330,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(format('{0}', inputs.include_legacy_32bit) != 'false' && '[{"arch":"x86_64","vs_arch":"x64","vcvars_arch":"x64 uwp","openssl_target":"VC-WIN64A-UWP","artifact":"datachannel-uwp-x64"},{"arch":"arm64","vs_arch":"ARM64","vcvars_arch":"x64_arm64 uwp","openssl_target":"VC-WIN64-ARM-UWP","artifact":"datachannel-uwp-arm64"},{"arch":"x86","vs_arch":"Win32","vcvars_arch":"x64_x86 uwp","openssl_target":"VC-WIN32-UWP","artifact":"datachannel-uwp-x86"}]' || '[{"arch":"x86_64","vs_arch":"x64","vcvars_arch":"x64 uwp","openssl_target":"VC-WIN64A-UWP","artifact":"datachannel-uwp-x64"},{"arch":"arm64","vs_arch":"ARM64","vcvars_arch":"x64_arm64 uwp","openssl_target":"VC-WIN64-ARM-UWP","artifact":"datachannel-uwp-arm64"}]') }}
+        include: ${{ fromJson(format('{0}', inputs.include_legacy_32bit) != 'false' && '[{"arch":"x86_64","vs_arch":"x64","artifact":"datachannel-uwp-x64"},{"arch":"arm64","vs_arch":"ARM64","artifact":"datachannel-uwp-arm64"},{"arch":"x86","vs_arch":"Win32","artifact":"datachannel-uwp-x86"}]' || '[{"arch":"x86_64","vs_arch":"x64","artifact":"datachannel-uwp-x64"},{"arch":"arm64","vs_arch":"ARM64","artifact":"datachannel-uwp-arm64"}]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -369,7 +379,7 @@ jobs:
               Write-Host "Applied patch $PatchRel -> $RepoDir."
             }
           }
-          foreach ($p in @('patches/system-root-ca.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch', 'patches/rtp-packetizer-fixes.patch')) {
+          foreach ($p in @('patches/system-root-ca.patch', 'patches/mbedtls-win32-threading.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch', 'patches/rtp-packetizer-fixes.patch')) {
             Apply-PatchIdempotent 'deps/libdatachannel' $p
           }
           if (-not (Test-Path 'deps/libdatachannel/deps/libjuice/src/conn_mux.c')) {
@@ -410,121 +420,84 @@ jobs:
             }
           }
 
-      - name: Cache static OpenSSL ${{ env.OPENSSL_VERSION }} for UWP ${{ matrix.arch }}
-        id: cache-openssl-uwp
+      - name: Cache static Mbed TLS ${{ env.MBEDTLS_VERSION }} for UWP ${{ matrix.arch }}
+        id: cache-mbedtls-uwp
         uses: actions/cache@v5
         with:
-          path: ${{ runner.temp }}/openssl-uwp-${{ matrix.arch }}
-          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-uwp-${{ matrix.arch }}-min-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          path: ${{ runner.temp }}/mbedtls-uwp-${{ matrix.arch }}
+          key: mbedtls-${{ env.MBEDTLS_VERSION }}-${{ env.MBEDTLS_SHA256 }}-uwp-${{ matrix.arch }}-v1-${{ hashFiles('cmake/mbedtls/*', '.github/workflows/build-runtime.yml') }}
 
-      - name: Build static OpenSSL ${{ env.OPENSSL_VERSION }} for UWP ${{ matrix.arch }}
-        if: steps.cache-openssl-uwp.outputs.cache-hit != 'true'
+      - name: Build static Mbed TLS ${{ env.MBEDTLS_VERSION }} for UWP ${{ matrix.arch }}
+        if: steps.cache-mbedtls-uwp.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $work = Join-Path $env:RUNNER_TEMP "openssl-build-uwp-${{ matrix.arch }}"
-          $out = Join-Path $env:RUNNER_TEMP "openssl-uwp-${{ matrix.arch }}"
+          $work = Join-Path $env:RUNNER_TEMP "mbedtls-build-uwp-${{ matrix.arch }}"
+          $out = Join-Path $env:RUNNER_TEMP "mbedtls-uwp-${{ matrix.arch }}"
+          if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+          if (Test-Path $out) { Remove-Item -Recurse -Force $out }
           New-Item -ItemType Directory -Force -Path $work, $out | Out-Null
 
-          $perlExe = @('C:\Strawberry\perl\bin\perl.exe', 'C:\Perl64\bin\perl.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $perlExe) {
-            choco install -y strawberryperl --no-progress
-            $perlExe = 'C:\Strawberry\perl\bin\perl.exe'
-          }
-          if (-not (Test-Path $perlExe)) { throw "Native Windows Strawberry Perl not found." }
-          $perlDir = Split-Path $perlExe -Parent
-
-          $nasmDir = @('C:\Program Files\NASM', 'C:\ProgramData\chocolatey\bin') | Where-Object { Test-Path (Join-Path $_ 'nasm.exe') } | Select-Object -First 1
-          if (-not $nasmDir -and "${{ matrix.arch }}" -ne "arm64") {
-            if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
-              choco install -y nasm --no-progress
-            }
-            $nasmCmd = Get-Command nasm -ErrorAction SilentlyContinue
-            if ($nasmCmd) { $nasmDir = Split-Path $nasmCmd.Source -Parent }
-          }
-
-          $tar = Join-Path $work "openssl.tar.gz"
-          curl.exe -fsSL --retry 3 "https://github.com/openssl/openssl/releases/download/openssl-$($env:OPENSSL_VERSION)/openssl-$($env:OPENSSL_VERSION).tar.gz" -o $tar
+          $tar = Join-Path $work "mbedtls.tar.bz2"
+          curl.exe -fsSL --retry 3 "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$($env:MBEDTLS_VERSION)/mbedtls-$($env:MBEDTLS_VERSION).tar.bz2" -o $tar
           $actualSha = (Get-FileHash -Algorithm SHA256 -Path $tar).Hash.ToLowerInvariant()
-          if ($actualSha -ne $env:OPENSSL_SHA256) {
-            throw "OpenSSL SHA-256 mismatch: expected $($env:OPENSSL_SHA256), got $actualSha"
+          if ($actualSha -ne $env:MBEDTLS_SHA256) {
+            throw "Mbed TLS SHA-256 mismatch: expected $($env:MBEDTLS_SHA256), got $actualSha"
           }
           Push-Location $work
           try {
-            cmake -E tar xzf $tar
+            cmake -E tar xjf $tar
           } finally {
             Pop-Location
           }
 
-          $src = Join-Path $work "openssl-$($env:OPENSSL_VERSION)"
-          # Redact OpenSSL compiler_flags[] in crypto/buildinf.h so /d1trimfile paths never appear in libcrypto.
-          $mkBuildInf = Join-Path $src "util\mkbuildinf.pl"
-          $mkBuildInfOrig = Get-Content -Raw -Path $mkBuildInf
-          $mkBuildInfNew = $mkBuildInfOrig.Replace('$cflags = "compiler: $cflags";', '$cflags = "compiler: redacted";')
-          if ($mkBuildInfNew -eq $mkBuildInfOrig) { throw "Failed to redact compiler_flags in $mkBuildInf" }
-          Set-Content -Path $mkBuildInf -Value $mkBuildInfNew -NoNewline
+          $src = Join-Path $work "mbedtls-$($env:MBEDTLS_VERSION)"
+          Copy-Item -Force "cmake/mbedtls/dc_unity_mbedtls_config.h" (Join-Path $src "include\dc_unity_mbedtls_config.h")
+          Copy-Item -Force "cmake/mbedtls/threading_alt.h" (Join-Path $src "include\threading_alt.h")
+          $srcFwd = $src -replace '\\', '/'
+          $bld = Join-Path $work "build"
+          $cFlags = "/MD /O1 /Ob1 /DNDEBUG /Gy /Gw /Zc:inline /d1trimfile:$src /d1trimfile:$srcFwd"
 
-          $srcForward = $src -replace '\\', '/'
-          $vcvarsAll = Join-Path $env:VS_INSTALL_PATH "VC\Auxiliary\Build\vcvarsall.bat"
-          $jomCmd = Get-Command jom -ErrorAction SilentlyContinue
-          $pathParts = @($perlDir)
-          if ($nasmDir) { $pathParts += $nasmDir }
-          if ($jomCmd) { $pathParts += (Split-Path $jomCmd.Source -Parent) }
-          $cleanPath = ($pathParts + @('C:\Windows\System32', 'C:\Windows', 'C:\Windows\System32\Wbem', 'C:\Windows\System32\WindowsPowerShell\v1.0')) -join ';'
-          $minFlags = ($env:OPENSSL_MINIMAL_FLAGS -replace '\s+', ' ').Trim()
-          # Override 10-main.conf's no-shared /MT with /MD /Zl so UWP static OpenSSL matches the dynamic UWP CRT with zero LNK4098 conflicts.
-          $cfgArgs = "${{ matrix.openssl_target }} $minFlags no-winstore /Gy /Gw /Zc:inline /MD /Zl `"/d1trimfile:$src`" `"/d1trimfile:$srcForward`" `"--prefix=C:\Program Files\OpenSSL`" `"--openssldir=C:\Program Files\Common Files\SSL`" --libdir=lib"
-          $cfgBat = Join-Path $work "configure-openssl-uwp.cmd"
-          @(
-            "@echo off",
-            "setlocal",
-            "set `"PATH=$cleanPath`"",
-            "call `"$vcvarsAll`" ${{ matrix.vcvars_arch }} || exit /b 1",
-            "cd /d `"$src`" || exit /b 1",
-            "`"$perlExe`" Configure $cfgArgs || exit /b 1"
-          ) | Set-Content -Path $cfgBat -Encoding ASCII
-          & cmd.exe /c "`"$cfgBat`""
-          if ($LASTEXITCODE -ne 0) { throw "OpenSSL UWP Configure failed for ${{ matrix.arch }}." }
+          cmake -S $src -B $bld `
+            -G "$env:VS_GENERATOR" `
+            -A "${{ matrix.vs_arch }}" `
+            "-DCMAKE_SYSTEM_NAME=WindowsStore" `
+            "-DCMAKE_SYSTEM_VERSION=10.0" `
+            "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW" `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" `
+            "-DCMAKE_C_FLAGS_MINSIZEREL=$cFlags" `
+            "-DMBEDTLS_USER_CONFIG_FILE:STRING=dc_unity_mbedtls_config.h" `
+            "-DMBEDTLS_FATAL_WARNINGS=OFF" `
+            "-DENABLE_TESTING=OFF" `
+            "-DENABLE_PROGRAMS=OFF" `
+            "-DUSE_SHARED_MBEDTLS_LIBRARY=OFF" `
+            "-DUSE_STATIC_MBEDTLS_LIBRARY=ON" `
+            "-DCMAKE_INSTALL_PREFIX=$out"
+          if ($LASTEXITCODE -ne 0) { throw "Mbed TLS UWP configure failed." }
+          cmake --build $bld --config MinSizeRel --parallel
+          if ($LASTEXITCODE -ne 0) { throw "Mbed TLS UWP build failed." }
+          cmake --install $bld --config MinSizeRel
+          if ($LASTEXITCODE -ne 0) { throw "Mbed TLS UWP install failed." }
 
-          # Strip /Zi /Fdossl_static.pdb so parallel jom builds never contend on mspdbsrv and static libs omit PDB paths.
-          $mkPath = Join-Path $src "Makefile"
-          (Get-Content -Raw -Path $mkPath) -replace '/Zi\s+/Fd\S+\s*', '' | Set-Content -Path $mkPath -NoNewline
-
-          $buildBat = Join-Path $work "build-openssl-uwp.cmd"
-          @(
-            "@echo off",
-            "setlocal",
-            "set `"PATH=$cleanPath`"",
-            "call `"$vcvarsAll`" ${{ matrix.vcvars_arch }} || exit /b 1",
-            "cd /d `"$src`" || exit /b 1",
-            "where jom >nul 2>nul && (jom -j %NUMBER_OF_PROCESSORS% build_libs || exit /b 1) || (nmake build_libs || exit /b 1)"
-          ) | Set-Content -Path $buildBat -Encoding ASCII
-          & cmd.exe /c "`"$buildBat`""
-          if ($LASTEXITCODE -ne 0) { throw "Static OpenSSL UWP build failed for ${{ matrix.arch }}." }
-
-          New-Item -ItemType Directory -Force -Path "$out\lib", "$out\include\openssl" | Out-Null
-          Copy-Item -Force (Join-Path $src "libssl.lib") (Join-Path $out "lib\libssl.lib")
-          Copy-Item -Force (Join-Path $src "libcrypto.lib") (Join-Path $out "lib\libcrypto.lib")
-          Copy-Item -Force (Join-Path $src "include\openssl\*.h") (Join-Path $out "include\openssl")
+          Copy-Item -Force "cmake/mbedtls/dc_unity_mbedtls_config.h" (Join-Path $out "include\dc_unity_mbedtls_config.h")
+          Copy-Item -Force "cmake/mbedtls/threading_alt.h" (Join-Path $out "include\threading_alt.h")
 
       - name: Configure & build UWP datachannel.dll (${{ matrix.arch }})
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $ossl = (Join-Path $env:RUNNER_TEMP "openssl-uwp-${{ matrix.arch }}") -replace '\\', '/'
+          $mbed = (Join-Path $env:RUNNER_TEMP "mbedtls-uwp-${{ matrix.arch }}") -replace '\\', '/'
           cmake -S . -B "build-uwp-${{ matrix.arch }}" `
             -G "$env:VS_GENERATOR" `
             -A "${{ matrix.vs_arch }}" `
             "-DCMAKE_SYSTEM_NAME=WindowsStore" `
             "-DCMAKE_SYSTEM_VERSION=10.0" `
-            "-DOPENSSL_ROOT_DIR=$ossl" `
-            "-DOPENSSL_INCLUDE_DIR=$ossl/include" `
-            "-DOPENSSL_CRYPTO_LIBRARY=$ossl/lib/libcrypto.lib" `
-            "-DOPENSSL_SSL_LIBRARY=$ossl/lib/libssl.lib" `
+            "-DMBEDTLS_ROOT_DIR=$mbed" `
+            "-DDC_UNITY_USE_MBEDTLS=ON" `
             "-DDC_UNITY_STATIC_RUNTIME=OFF" `
-            "-DDC_UNITY_STATIC_OPENSSL=ON" `
+            "-DDC_UNITY_ENABLE_LTO=OFF" `
             "-DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON" `
             "-DDC_UNITY_ENABLE_MEDIA=$env:ENABLE_MEDIA"
           if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
@@ -543,9 +516,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed." }
           $deps | Write-Host
 
-          # UWP DLLs must use dynamic UWP CRT (*_app.dll) and must not link desktop-only DLLs, desktop CRT, or dynamic OpenSSL.
-          # Note: WindowsApp.lib legally forwards UWP-approved CryptoAPI calls (used by OpenSSL 3 and our Windows/UWP TLS chain verifier) to CRYPT32.dll.
-          $forbidden = @('libssl', 'libcrypto', 'user32.dll', 'kernel32.dll', 'advapi32.dll', 'vcruntime140.dll', 'msvcp140.dll')
+          # UWP DLLs must use dynamic UWP CRT (*_app.dll) and must not link desktop-only DLLs, desktop CRT, or dynamic TLS libs.
+          # Note: WindowsApp.lib legally forwards UWP-approved CryptoAPI/CNG/SRWLOCK calls to CRYPT32.dll and bcrypt.dll.
+          $forbidden = @('libssl', 'libcrypto', 'libmbed', 'user32.dll', 'kernel32.dll', 'advapi32.dll', 'vcruntime140.dll', 'msvcp140.dll')
           $joined = ($deps -join "`n").ToLowerInvariant()
           foreach ($bad in $forbidden) {
             if ($joined -match [regex]::Escape($bad)) {
@@ -555,13 +528,12 @@ jobs:
 
           $imports = (& dumpbin /imports $dll) -join "`n"
           if ($LASTEXITCODE -ne 0) { throw "dumpbin /imports failed." }
-          foreach ($reqImport in @('CertGetCertificateChain', 'CertVerifyCertificateChainPolicy')) {
+          foreach ($reqImport in @('CertGetCertificateChain', 'CertVerifyCertificateChainPolicy', 'BCryptGenRandom', 'InitializeSRWLock', 'AcquireSRWLockExclusive', 'ReleaseSRWLockExclusive')) {
             if ($imports -notmatch "\b$([regex]::Escape($reqImport))\b") {
-              throw "Expected WACK-approved OS TLS trust import '$reqImport' not found in UWP datachannel.dll"
+              throw "Expected WACK-approved OS TLS/RNG/SRWLOCK import '$reqImport' not found in UWP datachannel.dll"
             }
           }
-          # Built with no-winstore, so neither OpenSSL nor verifiedtlstransport.obj references CertOpenSystemStore*.
-          foreach ($badImport in @('CertOpenSystemStoreA', 'CertOpenSystemStoreW', 'CryptDecodeObjectEx', 'LocalFree', 'LoadLibraryA', 'LoadLibraryW')) {
+          foreach ($badImport in @('CertOpenSystemStoreA', 'CertOpenSystemStoreW', 'CryptDecodeObjectEx', 'CryptAcquireContextA', 'CryptAcquireContextW', 'CryptGenRandom', 'LocalFree', 'LoadLibraryA', 'LoadLibraryW', 'MoveFileExA')) {
             if ($imports -match "\b$([regex]::Escape($badImport))\b") {
               throw "Forbidden desktop-only import '$badImport' found in UWP datachannel.dll"
             }
@@ -581,6 +553,19 @@ jobs:
             foreach ($badVt in @('CertOpenSystemStore', 'CryptDecodeObjectEx', 'LocalFree', 'LoadLibraryA', 'LoadLibraryW')) {
               if ($vtSyms -match [regex]::Escape($badVt)) {
                 throw "Unexpected symbol '$badVt' referenced by $($vtObj.FullName) in UWP build"
+              }
+            }
+          }
+          $tlsObjs = @(Get-ChildItem -Path "build-uwp-${{ matrix.arch }}" -Recurse -Filter "tls*.obj" | Where-Object { $_.Name -match '^tls(\.cpp)?\.obj$' })
+          if ($tlsObjs.Count -eq 0) {
+            throw "Expected tls.obj under build-uwp-${{ matrix.arch }} for UWP SRWLOCK threading audit"
+          }
+          foreach ($tlsObj in $tlsObjs) {
+            $tlsSyms = (& dumpbin /symbols $tlsObj.FullName) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin /symbols failed on $($tlsObj.FullName)." }
+            foreach ($reqTls in @('InitializeSRWLock', 'AcquireSRWLockExclusive', 'ReleaseSRWLockExclusive', 'mbedtls_threading_set_alt')) {
+              if ($tlsSyms -notmatch [regex]::Escape($reqTls)) {
+                throw "Expected SRWLOCK threading symbol '$reqTls' missing from $($tlsObj.FullName) in UWP build"
               }
             }
           }
@@ -661,7 +646,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch; do
+          for p in patches/system-root-ca.patch patches/mbedtls-win32-threading.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
@@ -701,7 +686,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/openssl-linux-${{ matrix.arch }}
-          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-linux-${{ matrix.arch }}-min-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-linux-${{ matrix.arch }}-tier1-v3-${{ hashFiles('.github/workflows/build-runtime.yml') }}
 
       - name: Build static OpenSSL ${{ env.OPENSSL_VERSION }} for Linux ${{ matrix.arch }}
         if: steps.cache-openssl-linux.outputs.cache-hit != 'true'
@@ -725,7 +710,8 @@ jobs:
           fi
           # shellcheck disable=SC2086
           ./Configure "${{ matrix.openssl_target }}" ${OPENSSL_MINIMAL_FLAGS} \
-            -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden \
+            -Os -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden \
+            -fno-unwind-tables -fno-asynchronous-unwind-tables \
             "-ffile-prefix-map=${WORK}=." \
             --prefix=/usr --openssldir=/etc/ssl --libdir=lib
           make -j"$(nproc)" build_libs
@@ -758,6 +744,7 @@ jobs:
             -DOPENSSL_SSL_LIBRARY="${OPENSSL_LINUX}/lib/libssl.a" \
             -DDC_UNITY_STATIC_RUNTIME=ON \
             -DDC_UNITY_STATIC_OPENSSL=ON \
+            -DDC_UNITY_ENABLE_LTO=ON \
             -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON \
             -DDC_UNITY_ENABLE_MEDIA="${ENABLE_MEDIA}"
           cmake --build "build-linux-${{ matrix.arch }}" --target datachannel --parallel
@@ -848,7 +835,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch; do
+          for p in patches/system-root-ca.patch patches/mbedtls-win32-threading.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
@@ -864,22 +851,24 @@ jobs:
         id: macos-sdk
         run: echo "sdk_ver=$(xcrun --sdk macosx --show-sdk-version)" >> "$GITHUB_OUTPUT"
 
-      - name: Cache Universal static OpenSSL for macOS
+      - name: Cache static OpenSSL for macOS (arm64 + x86_64)
         id: cache-openssl-macos
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/openssl-macos-universal
-          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-macos-universal-min11-privateetcssl-sdk${{ steps.macos-sdk.outputs.sdk_ver }}-min-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-macos-perarch-min11-privateetcssl-sdk${{ steps.macos-sdk.outputs.sdk_ver }}-tier1-v4-${{ hashFiles('.github/workflows/build-runtime.yml') }}
 
-      - name: Build Universal static OpenSSL (arm64 + x86_64)
+      - name: Build static OpenSSL for macOS (arm64 + x86_64)
         if: steps.cache-openssl-macos.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           NCPU=$(sysctl -n hw.ncpu)
           WORK="${RUNNER_TEMP}/openssl-build-macos"
           OUT="${RUNNER_TEMP}/openssl-macos-universal"
-          mkdir -p "$WORK" "$OUT/lib"
+          rm -rf "$WORK" "$OUT"
+          mkdir -p "$WORK" "$OUT"
           cd "$WORK"
+          WORK=$(pwd -P)
 
           curl -fsSL --retry 3 "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" -o openssl.tar.gz
           echo "${OPENSSL_SHA256}  openssl.tar.gz" | shasum -a 256 -c -
@@ -896,68 +885,115 @@ jobs:
             pushd "src-${ARCH}"
             # shellcheck disable=SC2086
             ./Configure "$TARGET" ${OPENSSL_MINIMAL_FLAGS} \
-              -mmacosx-version-min=11.0 -ffunction-sections -fdata-sections -fvisibility=hidden \
+              -Os -mmacosx-version-min=11.0 -ffunction-sections -fdata-sections -fvisibility=hidden \
               "-ffile-prefix-map=${WORK}=." \
               --prefix=/usr --openssldir=/private/etc/ssl --libdir=lib
             make -j"$NCPU" build_libs
-            rm -rf "$WORK/stage-${ARCH}"
+            rm -rf "$WORK/stage-${ARCH}" "$OUT/${ARCH}"
+            mkdir -p "$OUT/${ARCH}/lib"
             make DESTDIR="$WORK/stage-${ARCH}" install_dev
+            cp -R "$WORK/stage-${ARCH}/usr/include" "$OUT/${ARCH}/include"
+            cp "$WORK/stage-${ARCH}/usr/lib/libssl.a" "$OUT/${ARCH}/lib/libssl.a"
+            cp "$WORK/stage-${ARCH}/usr/lib/libcrypto.a" "$OUT/${ARCH}/lib/libcrypto.a"
+            for LIB in "$OUT/${ARCH}/lib/libssl.a" "$OUT/${ARCH}/lib/libcrypto.a"; do
+              ACTUAL_ARCHS=$(lipo -archs "$LIB")
+              echo "Verified $LIB archs: $ACTUAL_ARCHS"
+              if [ "$ACTUAL_ARCHS" != "$ARCH" ]; then
+                echo "ERROR: Expected thin $ARCH static archive for $LIB, got: $ACTUAL_ARCHS"
+                exit 1
+              fi
+            done
             popd
           done
 
-          rm -rf "$OUT/include"
-          cp -R "$WORK/stage-arm64/usr/include" "$OUT/include"
-          lipo -create "$WORK/stage-arm64/usr/lib/libssl.a" "$WORK/stage-x86_64/usr/lib/libssl.a" -output "$OUT/lib/libssl.a"
-          lipo -create "$WORK/stage-arm64/usr/lib/libcrypto.a" "$WORK/stage-x86_64/usr/lib/libcrypto.a" -output "$OUT/lib/libcrypto.a"
-
-      - name: Configure & build Universal libdatachannel.dylib
+      - name: Configure & build Universal libdatachannel.dylib (per-arch slices)
         run: |
+          set -euo pipefail
           OPENSSL_MACOS="${RUNNER_TEMP}/openssl-macos-universal"
-          cmake -S . -B build-macos \
-            -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
-            -DOPENSSL_ROOT_DIR="${OPENSSL_MACOS}" \
-            -DOPENSSL_INCLUDE_DIR="${OPENSSL_MACOS}/include" \
-            -DOPENSSL_CRYPTO_LIBRARY="${OPENSSL_MACOS}/lib/libcrypto.a" \
-            -DOPENSSL_SSL_LIBRARY="${OPENSSL_MACOS}/lib/libssl.a" \
-            -DDC_UNITY_STATIC_OPENSSL=ON \
-            -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON \
-            -DDC_UNITY_ENABLE_MEDIA="${ENABLE_MEDIA}"
-          cmake --build build-macos --target datachannel --parallel
+          for ARCH in arm64 x86_64; do
+            OPENSSL_ARCH="${OPENSSL_MACOS}/${ARCH}"
+            test -f "${OPENSSL_ARCH}/include/openssl/ssl.h"
+            test -f "${OPENSSL_ARCH}/lib/libssl.a"
+            test -f "${OPENSSL_ARCH}/lib/libcrypto.a"
+            cmake -S . -B "build-macos-${ARCH}" \
+              -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_OSX_ARCHITECTURES="${ARCH}" \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+              -DOPENSSL_ROOT_DIR="${OPENSSL_ARCH}" \
+              -DOPENSSL_INCLUDE_DIR="${OPENSSL_ARCH}/include" \
+              -DOPENSSL_CRYPTO_LIBRARY="${OPENSSL_ARCH}/lib/libcrypto.a" \
+              -DOPENSSL_SSL_LIBRARY="${OPENSSL_ARCH}/lib/libssl.a" \
+              -DDC_UNITY_STATIC_OPENSSL=ON \
+              -DDC_UNITY_ENABLE_LTO=ON \
+              -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON \
+              -DDC_UNITY_ENABLE_MEDIA="${ENABLE_MEDIA}"
+            cmake --build "build-macos-${ARCH}" --target datachannel --parallel
+            SLICE="build-macos-${ARCH}/artifacts/libdatachannel.dylib"
+            test -f "$SLICE"
+            SLICE_ARCHS=$(lipo -archs "$SLICE")
+            if [ "$SLICE_ARCHS" != "$ARCH" ]; then
+              echo "ERROR: Expected thin $ARCH slice for $SLICE, got: $SLICE_ARCHS"
+              exit 1
+            fi
+          done
+          mkdir -p build-macos/artifacts
+          rm -f build-macos/artifacts/libdatachannel.dylib
+          lipo -create \
+            build-macos-arm64/artifacts/libdatachannel.dylib \
+            build-macos-x86_64/artifacts/libdatachannel.dylib \
+            -output build-macos/artifacts/libdatachannel.dylib
 
       - name: Verify Universal dylib architectures, dependencies, and exports
         run: |
+          set -euo pipefail
           DYLIB="build-macos/artifacts/libdatachannel.dylib"
           test -f "$DYLIB"
           strip -x "$DYLIB"
           codesign --force --sign - "$DYLIB"
           codesign --verify --verbose "$DYLIB"
 
-          echo "=== lipo -info ==="
+          echo "=== lipo -info / -archs ==="
           lipo -info "$DYLIB"
-          lipo -info "$DYLIB" | grep -q 'arm64'
-          lipo -info "$DYLIB" | grep -q 'x86_64'
-
-          echo "=== otool -L ==="
-          otool -L "$DYLIB"
-          if otool -L "$DYLIB" | grep -E 'libssl|libcrypto|/opt/homebrew|/usr/local'; then
-            echo "ERROR: Unexpected dynamic library dependency in libdatachannel.dylib"
+          LIPO_ARCHS=$(lipo -archs "$DYLIB")
+          SORTED_ARCHS=$(printf '%s\n' "$LIPO_ARCHS" | tr ' ' '\n' | sed '/^$/d' | sort | paste -sd ' ' -)
+          if [ "$SORTED_ARCHS" != "arm64 x86_64" ]; then
+            echo "ERROR: Expected exact arm64 + x86_64 Universal binary, got: $LIPO_ARCHS"
             exit 1
           fi
 
+          echo "=== otool -D & -L (per slice) ==="
+          for ARCH in arm64 x86_64; do
+            OTOOL_ID_RAW=$(otool -arch "$ARCH" -D "$DYLIB")
+            INSTALL_NAME=$(printf '%s\n' "$OTOOL_ID_RAW" | tail -n +2 | tr -d '[:space:]')
+            echo "Install name ($ARCH): $INSTALL_NAME"
+            if [ "$INSTALL_NAME" != "@loader_path/libdatachannel.dylib" ]; then
+              echo "ERROR: Unexpected install name in macOS $ARCH slice: got '${INSTALL_NAME}', expected '@loader_path/libdatachannel.dylib'"
+              exit 1
+            fi
+            echo "--- otool -arch $ARCH -L ---"
+            OTOOL_OUT=$(otool -arch "$ARCH" -L "$DYLIB")
+            printf '%s\n' "$OTOOL_OUT"
+            if printf '%s\n' "$OTOOL_OUT" | grep -E 'libssl|libcrypto|libmbed|/opt/homebrew|/usr/local|/opt/local'; then
+              echo "ERROR: Unexpected dynamic library dependency in macOS $ARCH slice of libdatachannel.dylib"
+              exit 1
+            fi
+          done
+
           echo "=== Exported symbols (per slice) ==="
           for ARCH in arm64 x86_64; do
-            nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcCreatePeerConnection$'
-            nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcGetPeerConnectionStats$'
+            NM_OUT=$(nm -arch "$ARCH" -gU "$DYLIB")
+            grep -q ' T _rtcCreatePeerConnection$' <<< "$NM_OUT"
+            grep -q ' T _rtcGetPeerConnectionStats$' <<< "$NM_OUT"
             if [ "${ENABLE_MEDIA}" = "ON" ]; then
-              nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcAddTrackEx$'
-              nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcSetOpusPacketizer$'
-              nm -arch "$ARCH" -gU "$DYLIB" | grep ' T _rtcSetTrackHeaderExtensions$'
+              grep -q ' T _rtcAddTrackEx$' <<< "$NM_OUT"
+              grep -q ' T _rtcSetOpusPacketizer$' <<< "$NM_OUT"
+              grep -q ' T _rtcSetTrackHeaderExtensions$' <<< "$NM_OUT"
             fi
-            if nm -arch "$ARCH" -gU "$DYLIB" | awk '$2 ~ /^[TWDBRSC]$/ {print $3}' | grep -Ev '^_rtc'; then
-              echo "ERROR: Unexpected non-rtc* symbol exported in macOS $ARCH slice"
+            UNEXPECTED_SYMS=$(printf '%s\n' "$NM_OUT" | awk '$2 ~ /^[TWDBRSC]$/ {print $3}' | grep -Ev '^_rtc' || true)
+            if [ -n "$UNEXPECTED_SYMS" ]; then
+              echo "ERROR: Unexpected non-rtc* symbol exported in macOS $ARCH slice:"
+              printf '%s\n' "$UNEXPECTED_SYMS"
               exit 1
             fi
           done
@@ -988,8 +1024,6 @@ jobs:
             sdk: iphoneos
             deployment_target: '13.0'
             min_flag: '-mios-version-min=13.0'
-            openssl_target: ios64-cross
-            openssl_extra_flags: '-mios-version-min=13.0'
             artifact: datachannel-ios
           - platform: tvOS
             slug: tvos
@@ -998,8 +1032,6 @@ jobs:
             sdk: appletvos
             deployment_target: '13.0'
             min_flag: '-mtvos-version-min=13.0'
-            openssl_target: tvos64-cross
-            openssl_extra_flags: ''
             artifact: datachannel-tvos
           - platform: visionOS
             slug: visionos
@@ -1008,8 +1040,6 @@ jobs:
             sdk: xros
             deployment_target: '1.0'
             min_flag: '-target arm64-apple-xros1.0'
-            openssl_target: visionos64-cross
-            openssl_extra_flags: ''
             artifact: datachannel-visionos
     steps:
       - name: Checkout repository
@@ -1045,7 +1075,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch; do
+          for p in patches/system-root-ca.patch patches/mbedtls-win32-threading.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
@@ -1061,54 +1091,55 @@ jobs:
         id: apple-sdk
         run: echo "sdk_ver=$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-version)" >> "$GITHUB_OUTPUT"
 
-      - name: Cache static OpenSSL for ${{ matrix.platform }} arm64
-        id: cache-openssl-apple
+      - name: Cache static Mbed TLS ${{ env.MBEDTLS_VERSION }} for ${{ matrix.platform }} arm64
+        id: cache-mbedtls-apple
         uses: actions/cache@v5
         with:
-          path: ${{ runner.temp }}/openssl-${{ matrix.slug }}-arm64
-          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-${{ matrix.slug }}-arm64-min${{ matrix.deployment_target }}-sdk${{ steps.apple-sdk.outputs.sdk_ver }}-min-v2-${{ hashFiles('cmake/openssl/*.conf', '.github/workflows/build-runtime.yml') }}
+          path: ${{ runner.temp }}/mbedtls-${{ matrix.slug }}-arm64
+          key: mbedtls-${{ env.MBEDTLS_VERSION }}-${{ env.MBEDTLS_SHA256 }}-${{ matrix.slug }}-arm64-min${{ matrix.deployment_target }}-sdk${{ steps.apple-sdk.outputs.sdk_ver }}-v1-${{ hashFiles('cmake/mbedtls/*', '.github/workflows/build-runtime.yml') }}
 
-      - name: Build static OpenSSL for ${{ matrix.platform }} arm64
-        if: steps.cache-openssl-apple.outputs.cache-hit != 'true'
+      - name: Build static Mbed TLS ${{ env.MBEDTLS_VERSION }} for ${{ matrix.platform }} arm64
+        if: steps.cache-mbedtls-apple.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          NCPU=$(sysctl -n hw.ncpu)
-          WORK="${RUNNER_TEMP}/openssl-build-${{ matrix.slug }}"
-          OUT="${RUNNER_TEMP}/openssl-${{ matrix.slug }}-arm64"
-          EXTRA_CONF="${GITHUB_WORKSPACE}/cmake/openssl/20-apple-extra.conf"
-          mkdir -p "$WORK"
+          WORK="${RUNNER_TEMP}/mbedtls-build-${{ matrix.slug }}"
+          OUT="${RUNNER_TEMP}/mbedtls-${{ matrix.slug }}-arm64"
+          CFG_DIR="${GITHUB_WORKSPACE}/cmake/mbedtls"
+          rm -rf "$WORK" "$OUT"
+          mkdir -p "$WORK" "$OUT"
           cd "$WORK"
 
-          curl -fsSL --retry 3 "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" -o openssl.tar.gz
-          echo "${OPENSSL_SHA256}  openssl.tar.gz" | shasum -a 256 -c -
-          tar -xzf openssl.tar.gz
-          cd "openssl-${OPENSSL_VERSION}"
-          # Redact OpenSSL compiler_flags[] in crypto/buildinf.h so -ffile-prefix-map=${WORK}=. never leaks into Apple static .a archives.
-          perl -pi -e 's/\$cflags = "compiler: \$cflags";/\$cflags = "compiler: redacted";/' util/mkbuildinf.pl
-          grep -q 'compiler: redacted' util/mkbuildinf.pl
+          curl -fsSL --retry 3 "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${MBEDTLS_VERSION}/mbedtls-${MBEDTLS_VERSION}.tar.bz2" -o mbedtls.tar.bz2
+          echo "${MBEDTLS_SHA256}  mbedtls.tar.bz2" | shasum -a 256 -c -
+          tar -xjf mbedtls.tar.bz2
+          SRC="${WORK}/mbedtls-${MBEDTLS_VERSION}"
+          cp "${CFG_DIR}/dc_unity_mbedtls_config.h" "${SRC}/include/"
+          cp "${CFG_DIR}/threading_alt.h" "${SRC}/include/"
 
-          cp "$EXTRA_CONF" Configurations/20-apple-extra.conf
-
-          export CROSS_TOP="$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-platform-path)/Developer"
-          export CROSS_SDK="$(basename "$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-path)")"
-          export CC="$(xcrun --sdk ${{ matrix.sdk }} -f clang)"
-
-          # shellcheck disable=SC2086
-          ./Configure "${{ matrix.openssl_target }}" ${OPENSSL_MINIMAL_FLAGS} \
-            ${{ matrix.openssl_extra_flags }} \
-            -ffunction-sections -fdata-sections -fvisibility=hidden -fno-common \
-            "-ffile-prefix-map=${WORK}=." \
-            --prefix=/usr --openssldir=/etc/ssl --libdir=lib
-          make -j"$NCPU" build_libs
-          STAGE="${WORK}/stage"
-          rm -rf "$STAGE" "$OUT"
-          mkdir -p "$STAGE" "$OUT"
-          make DESTDIR="$STAGE" install_dev
-          mv "$STAGE/usr/"* "$OUT/"
+          cmake -S "$SRC" -B "${WORK}/build" \
+            -G Ninja \
+            -DCMAKE_SYSTEM_NAME="${{ matrix.cmake_system }}" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="${{ matrix.deployment_target }}" \
+            -DCMAKE_OSX_SYSROOT="${{ matrix.sdk }}" \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_C_FLAGS_MINSIZEREL="-Oz -DNDEBUG -fno-common -ffunction-sections -fdata-sections -fvisibility=hidden -ffile-prefix-map=${WORK}=." \
+            -DMBEDTLS_USER_CONFIG_FILE:STRING=dc_unity_mbedtls_config.h \
+            -DMBEDTLS_FATAL_WARNINGS=OFF \
+            -DENABLE_TESTING=OFF \
+            -DENABLE_PROGRAMS=OFF \
+            -DUSE_SHARED_MBEDTLS_LIBRARY=OFF \
+            -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
+            -DCMAKE_INSTALL_PREFIX="$OUT"
+          cmake --build "${WORK}/build" --parallel
+          cmake --install "${WORK}/build"
+          cp "${CFG_DIR}/dc_unity_mbedtls_config.h" "${OUT}/include/"
+          cp "${CFG_DIR}/threading_alt.h" "${OUT}/include/"
 
       - name: Configure & build static libdatachannel for ${{ matrix.platform }} arm64
         run: |
-          OPENSSL_DIR="${RUNNER_TEMP}/openssl-${{ matrix.slug }}-arm64"
+          MBEDTLS_DIR="${RUNNER_TEMP}/mbedtls-${{ matrix.slug }}-arm64"
           cmake -S . -B "build-${{ matrix.slug }}" \
             -G Ninja \
             -DCMAKE_SYSTEM_NAME="${{ matrix.cmake_system }}" \
@@ -1117,19 +1148,17 @@ jobs:
             -DCMAKE_OSX_SYSROOT="${{ matrix.sdk }}" \
             -DCMAKE_BUILD_TYPE=Release \
             -DDC_UNITY_BUILD_STATIC=ON \
-            -DDC_UNITY_STATIC_OPENSSL=ON \
+            -DDC_UNITY_USE_MBEDTLS=ON \
+            -DDC_UNITY_ENABLE_LTO=OFF \
             -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON \
             -DDC_UNITY_ENABLE_MEDIA="${ENABLE_MEDIA}" \
-            -DOPENSSL_ROOT_DIR="${OPENSSL_DIR}" \
-            -DOPENSSL_INCLUDE_DIR="${OPENSSL_DIR}/include" \
-            -DOPENSSL_CRYPTO_LIBRARY="${OPENSSL_DIR}/lib/libcrypto.a" \
-            -DOPENSSL_SSL_LIBRARY="${OPENSSL_DIR}/lib/libssl.a"
+            -DMBEDTLS_ROOT_DIR="${MBEDTLS_DIR}"
           cmake --build "build-${{ matrix.slug }}" --target datachannel --parallel
 
       - name: Merge self-contained libdatachannel.a with hidden internal symbols
         run: |
           set -euo pipefail
-          OPENSSL_DIR="${RUNNER_TEMP}/openssl-${{ matrix.slug }}-arm64"
+          MBEDTLS_DIR="${RUNNER_TEMP}/mbedtls-${{ matrix.slug }}-arm64"
           BUILD_DIR="build-${{ matrix.slug }}"
           DIST_DIR="dist-${{ matrix.slug }}"
           mkdir -p "$DIST_DIR"
@@ -1141,21 +1170,26 @@ jobs:
           DEP_LIBS=(
             "$LIB_JUICE"
             "$LIB_SCTP"
-            "${OPENSSL_DIR}/lib/libssl.a"
-            "${OPENSSL_DIR}/lib/libcrypto.a"
           )
 
           test -f "$LIB_DC"
           test -f "$LIB_JUICE"
           test -f "$LIB_SCTP"
-          test -f "${OPENSSL_DIR}/lib/libssl.a"
-          test -f "${OPENSSL_DIR}/lib/libcrypto.a"
+          test -f "${MBEDTLS_DIR}/lib/libmbedtls.a"
+          test -f "${MBEDTLS_DIR}/lib/libmbedx509.a"
+          test -f "${MBEDTLS_DIR}/lib/libmbedcrypto.a"
 
           if [ "${ENABLE_MEDIA}" = "ON" ]; then
             LIB_SRTP=$(find "$BUILD_DIR" -type f -name 'libsrtp2.a' -print -quit)
             test -f "$LIB_SRTP"
             DEP_LIBS+=("$LIB_SRTP")
           fi
+
+          DEP_LIBS+=(
+            "${MBEDTLS_DIR}/lib/libmbedtls.a"
+            "${MBEDTLS_DIR}/lib/libmbedx509.a"
+            "${MBEDTLS_DIR}/lib/libmbedcrypto.a"
+          )
 
           echo "Pre-linking single object (hiding all non-rtc* internal symbols):"
           printf '  %s\n' "$LIB_DC" "${DEP_LIBS[@]}"
@@ -1216,7 +1250,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(format('{0}', inputs.include_legacy_32bit) != 'false' && '[{"abi":"arm64-v8a","openssl_target":"android-arm64"},{"abi":"armeabi-v7a","openssl_target":"android-arm"},{"abi":"x86_64","openssl_target":"android-x86_64"}]' || '[{"abi":"arm64-v8a","openssl_target":"android-arm64"},{"abi":"x86_64","openssl_target":"android-x86_64"}]') }}
+        include: ${{ fromJson(format('{0}', inputs.include_legacy_32bit) != 'false' && '[{"abi":"arm64-v8a"},{"abi":"armeabi-v7a"},{"abi":"x86_64"}]' || '[{"abi":"arm64-v8a"},{"abi":"x86_64"}]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -1251,7 +1285,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/system-root-ca.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch; do
+          for p in patches/system-root-ca.patch patches/mbedtls-win32-threading.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
@@ -1293,48 +1327,55 @@ jobs:
           echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
           echo "ndk_ver=$(basename "$NDK_DIR")" >> "$GITHUB_OUTPUT"
 
-      - name: Cache static OpenSSL for Android ${{ matrix.abi }}
-        id: cache-openssl-android
+      - name: Cache static Mbed TLS ${{ env.MBEDTLS_VERSION }} for Android ${{ matrix.abi }}
+        id: cache-mbedtls-android
         uses: actions/cache@v5
         with:
-          path: ${{ runner.temp }}/openssl-android-${{ matrix.abi }}
-          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-android-${{ matrix.abi }}-api${{ env.ANDROID_API_LEVEL }}-ndk${{ steps.android-ndk.outputs.ndk_ver }}-min-v2-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          path: ${{ runner.temp }}/mbedtls-android-${{ matrix.abi }}
+          key: mbedtls-${{ env.MBEDTLS_VERSION }}-${{ env.MBEDTLS_SHA256 }}-android-${{ matrix.abi }}-api${{ env.ANDROID_API_LEVEL }}-ndk${{ steps.android-ndk.outputs.ndk_ver }}-v1-${{ hashFiles('cmake/mbedtls/*', '.github/workflows/build-runtime.yml') }}
 
-      - name: Build static OpenSSL for Android ${{ matrix.abi }}
-        if: steps.cache-openssl-android.outputs.cache-hit != 'true'
+      - name: Build static Mbed TLS ${{ env.MBEDTLS_VERSION }} for Android ${{ matrix.abi }}
+        if: steps.cache-mbedtls-android.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          WORK="${RUNNER_TEMP}/openssl-build-android-${{ matrix.abi }}"
-          OUT="${RUNNER_TEMP}/openssl-android-${{ matrix.abi }}"
-          mkdir -p "$WORK"
+          WORK="${RUNNER_TEMP}/mbedtls-build-android-${{ matrix.abi }}"
+          OUT="${RUNNER_TEMP}/mbedtls-android-${{ matrix.abi }}"
+          CFG_DIR="${GITHUB_WORKSPACE}/cmake/mbedtls"
+          rm -rf "$WORK" "$OUT"
+          mkdir -p "$WORK" "$OUT"
           cd "$WORK"
 
-          curl -fsSL --retry 3 "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" -o openssl.tar.gz
-          echo "${OPENSSL_SHA256}  openssl.tar.gz" | sha256sum -c -
-          tar -xzf openssl.tar.gz
-          cd "openssl-${OPENSSL_VERSION}"
-          # Redact OpenSSL compiler_flags[] in crypto/buildinf.h so -ffile-prefix-map=${WORK}=. never leaks into static archives.
-          perl -pi -e 's/\$cflags = "compiler: \$cflags";/\$cflags = "compiler: redacted";/' util/mkbuildinf.pl
-          grep -q 'compiler: redacted' util/mkbuildinf.pl
+          curl -fsSL --retry 3 "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${MBEDTLS_VERSION}/mbedtls-${MBEDTLS_VERSION}.tar.bz2" -o mbedtls.tar.bz2
+          echo "${MBEDTLS_SHA256}  mbedtls.tar.bz2" | sha256sum -c -
+          tar -xjf mbedtls.tar.bz2
+          SRC="${WORK}/mbedtls-${MBEDTLS_VERSION}"
+          cp "${CFG_DIR}/dc_unity_mbedtls_config.h" "${SRC}/include/"
+          cp "${CFG_DIR}/threading_alt.h" "${SRC}/include/"
 
-          export PATH="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin:${PATH}"
-          # shellcheck disable=SC2086
-          ./Configure "${{ matrix.openssl_target }}" \
-            "-D__ANDROID_API__=${ANDROID_API_LEVEL}" \
-            ${OPENSSL_MINIMAL_FLAGS} \
-            -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden \
-            "-ffile-prefix-map=${WORK}=." \
-            --prefix=/usr --openssldir=/etc/ssl --libdir=lib
-          make -j"$(nproc)" build_libs
-          STAGE="${WORK}/stage"
-          rm -rf "$STAGE" "$OUT"
-          mkdir -p "$STAGE" "$OUT"
-          make DESTDIR="$STAGE" install_dev
-          mv "$STAGE/usr/"* "$OUT/"
+          cmake -S "$SRC" -B "${WORK}/build" \
+            -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_ROOT}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="${{ matrix.abi }}" \
+            -DANDROID_PLATFORM="android-${ANDROID_API_LEVEL}" \
+            -DANDROID_STL=c++_static \
+            -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_C_FLAGS_MINSIZEREL="-Oz -DNDEBUG -ffunction-sections -fdata-sections -fvisibility=hidden -fno-unwind-tables -fno-asynchronous-unwind-tables -ffile-prefix-map=${WORK}=." \
+            -DMBEDTLS_USER_CONFIG_FILE:STRING=dc_unity_mbedtls_config.h \
+            -DMBEDTLS_FATAL_WARNINGS=OFF \
+            -DENABLE_TESTING=OFF \
+            -DENABLE_PROGRAMS=OFF \
+            -DUSE_SHARED_MBEDTLS_LIBRARY=OFF \
+            -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
+            -DCMAKE_INSTALL_PREFIX="$OUT"
+          cmake --build "${WORK}/build" --parallel
+          cmake --install "${WORK}/build"
+          cp "${CFG_DIR}/dc_unity_mbedtls_config.h" "${OUT}/include/"
+          cp "${CFG_DIR}/threading_alt.h" "${OUT}/include/"
 
       - name: Configure & build libdatachannel.so for Android ${{ matrix.abi }}
         run: |
-          OPENSSL_ANDROID="${RUNNER_TEMP}/openssl-android-${{ matrix.abi }}"
+          MBEDTLS_ANDROID="${RUNNER_TEMP}/mbedtls-android-${{ matrix.abi }}"
           cmake -S . -B "build-android-${{ matrix.abi }}" \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -1343,12 +1384,10 @@ jobs:
             -DANDROID_PLATFORM="android-${ANDROID_API_LEVEL}" \
             -DANDROID_STL=c++_static \
             -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
-            -DCMAKE_FIND_ROOT_PATH="${OPENSSL_ANDROID}" \
-            -DOPENSSL_ROOT_DIR="${OPENSSL_ANDROID}" \
-            -DOPENSSL_INCLUDE_DIR="${OPENSSL_ANDROID}/include" \
-            -DOPENSSL_CRYPTO_LIBRARY="${OPENSSL_ANDROID}/lib/libcrypto.a" \
-            -DOPENSSL_SSL_LIBRARY="${OPENSSL_ANDROID}/lib/libssl.a" \
-            -DDC_UNITY_STATIC_OPENSSL=ON \
+            -DCMAKE_FIND_ROOT_PATH="${MBEDTLS_ANDROID}" \
+            -DMBEDTLS_ROOT_DIR="${MBEDTLS_ANDROID}" \
+            -DDC_UNITY_USE_MBEDTLS=ON \
+            -DDC_UNITY_ENABLE_LTO=ON \
             -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON \
             -DDC_UNITY_ENABLE_MEDIA="${ENABLE_MEDIA}"
           cmake --build "build-android-${{ matrix.abi }}" --target datachannel --parallel
@@ -1363,7 +1402,7 @@ jobs:
 
           echo "=== NEEDED libraries ==="
           "${TOOLCHAIN_BIN}/llvm-readelf" -d "$SO" | grep NEEDED
-          if "${TOOLCHAIN_BIN}/llvm-readelf" -d "$SO" | grep -E 'libssl|libcrypto|libc\+\+_shared'; then
+          if "${TOOLCHAIN_BIN}/llvm-readelf" -d "$SO" | grep -E 'libssl|libcrypto|libmbed|libc\+\+_shared'; then
             echo "ERROR: Forbidden dynamic dependency in Android libdatachannel.so"
             exit 1
           fi
@@ -1568,7 +1607,7 @@ jobs:
           cat > "$NOTES_FILE" <<EOF
           Precompiled native \`libdatachannel\` (${LIBDATACHANNEL_TAG}) binaries for Unity across all 15 platform/architecture targets.
 
-          - Licensed under **MPL-2.0** (\`libdatachannel\`, \`libjuice\`), **MIT** (\`plog\`), **BSD 3-Clause** (\`usrsctp\`, \`libsrtp2\`), and **Apache 2.0** (\`OpenSSL 3\`).
+          - Licensed under **MPL-2.0** (\`libdatachannel\`, \`libjuice\`), **MIT** (\`plog\`), **BSD 3-Clause** (\`usrsctp\`, \`libsrtp2\`), and **Apache 2.0** (\`OpenSSL 3\`, \`Mbed TLS 3.6 LTS\`).
           - Contains **only** compiled shared/static libraries (\`.dll\`, \`.so\`, \`.dylib\`, \`.a\`) plus license/notice text files (zero executables).
 
           ### SHA-256 Checksums

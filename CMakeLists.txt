@@ -18,9 +18,10 @@ project(libdatachannel-unity-runtime
 option(DC_UNITY_BUILD_STATIC "Build datachannel as a static library (enabled automatically for iOS, tvOS, visionOS)" OFF)
 option(DC_UNITY_STATIC_RUNTIME "Statically link C/C++ runtime (MSVC /MT on Windows Desktop, libstdc++/libgcc on Linux)" ON)
 option(DC_UNITY_STATIC_OPENSSL "Statically link OpenSSL into the plugin binary" ON)
+option(DC_UNITY_USE_MBEDTLS "Use static Mbed TLS 3.6 LTS instead of OpenSSL 3 (Android, Apple embedded, UWP)" OFF)
 option(DC_UNITY_ENABLE_MEDIA "Enable WebRTC Media / SRTP / RTP Track support (links static libsrtp2)" ON)
 option(DC_UNITY_OPTIMIZE_SIZE "Enable dead-code elimination, ICF, visibility hiding, and reproducible path suppression in Release/MinSizeRel builds" ON)
-option(DC_UNITY_ENABLE_LTO "Enable Link-Time Optimization for non-UWP shared library builds (always forced OFF on UWP and Apple static .a)" OFF)
+option(DC_UNITY_ENABLE_LTO "Enable Link-Time Optimization for non-UWP shared library builds (always forced OFF on UWP and Apple static .a)" ON)
 option(DC_UNITY_FETCH_LIBDATACHANNEL "Fetch libdatachannel via FetchContent if deps/libdatachannel is absent" OFF)
 set(DC_UNITY_LIBDATACHANNEL_TAG "v0.25.0" CACHE STRING "libdatachannel git tag used when fetching")
 set(DC_UNITY_LIBDATACHANNEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libdatachannel" CACHE PATH "Path to libdatachannel source tree")
@@ -101,7 +102,97 @@ if(DC_UNITY_OPTIMIZE_SIZE)
     endif()
 endif()
 
-if(DC_UNITY_STATIC_OPENSSL)
+if(DC_UNITY_USE_MBEDTLS)
+    set(DC_UNITY_STATIC_OPENSSL OFF)
+    set(_dc_mbed_cfg_dir "${CMAKE_CURRENT_SOURCE_DIR}/cmake/mbedtls")
+    if(DEFINED MBEDTLS_ROOT_DIR AND EXISTS "${MBEDTLS_ROOT_DIR}")
+        if(NOT MBEDTLS_INCLUDE_DIR AND EXISTS "${MBEDTLS_ROOT_DIR}/include")
+            set(MBEDTLS_INCLUDE_DIR "${MBEDTLS_ROOT_DIR}/include")
+        endif()
+        if(NOT MBEDTLS_LIBRARY)
+            foreach(_cand IN ITEMS
+                "${MBEDTLS_ROOT_DIR}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}mbedtls${CMAKE_STATIC_LIBRARY_SUFFIX}"
+                "${MBEDTLS_ROOT_DIR}/lib/libmbedtls.a"
+                "${MBEDTLS_ROOT_DIR}/lib/mbedtls.lib")
+                if(EXISTS "${_cand}")
+                    set(MBEDTLS_LIBRARY "${_cand}")
+                    break()
+                endif()
+            endforeach()
+        endif()
+        if(NOT MBEDX509_LIBRARY)
+            foreach(_cand IN ITEMS
+                "${MBEDTLS_ROOT_DIR}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}mbedx509${CMAKE_STATIC_LIBRARY_SUFFIX}"
+                "${MBEDTLS_ROOT_DIR}/lib/libmbedx509.a"
+                "${MBEDTLS_ROOT_DIR}/lib/mbedx509.lib")
+                if(EXISTS "${_cand}")
+                    set(MBEDX509_LIBRARY "${_cand}")
+                    break()
+                endif()
+            endforeach()
+        endif()
+        if(NOT MBEDCRYPTO_LIBRARY)
+            foreach(_cand IN ITEMS
+                "${MBEDTLS_ROOT_DIR}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}mbedcrypto${CMAKE_STATIC_LIBRARY_SUFFIX}"
+                "${MBEDTLS_ROOT_DIR}/lib/libmbedcrypto.a"
+                "${MBEDTLS_ROOT_DIR}/lib/mbedcrypto.lib")
+                if(EXISTS "${_cand}")
+                    set(MBEDCRYPTO_LIBRARY "${_cand}")
+                    break()
+                endif()
+            endforeach()
+        endif()
+    endif()
+
+    if(NOT MBEDTLS_INCLUDE_DIR OR NOT EXISTS "${MBEDTLS_INCLUDE_DIR}/mbedtls/ssl.h")
+        message(FATAL_ERROR "DC_UNITY_USE_MBEDTLS=ON but mbedtls/ssl.h was not found. Pass -DMBEDTLS_ROOT_DIR=<prefix> or -DMBEDTLS_INCLUDE_DIR=<dir>.")
+    endif()
+    foreach(_var IN ITEMS MBEDTLS_LIBRARY MBEDX509_LIBRARY MBEDCRYPTO_LIBRARY)
+        if(NOT ${_var} OR NOT EXISTS "${${_var}}")
+            message(FATAL_ERROR "DC_UNITY_USE_MBEDTLS=ON but ${_var} was not found ('${${_var}}'). Pass -DMBEDTLS_ROOT_DIR=<prefix> or explicit library paths.")
+        endif()
+    endforeach()
+
+    # Populate ALL-CAPS cache vars for deps/libsrtp/cmake/FindMbedTLS.cmake AND pre-create
+    # MbedTLS::Mbed* imported targets for libdatachannel so neither ever resolves system/Homebrew libs.
+    set(MBEDTLS_INCLUDE_DIRS "${MBEDTLS_INCLUDE_DIR};${_dc_mbed_cfg_dir}" CACHE STRING "" FORCE)
+    set(MBEDTLS_LIBRARY "${MBEDTLS_LIBRARY}" CACHE FILEPATH "" FORCE)
+    set(MBEDX509_LIBRARY "${MBEDX509_LIBRARY}" CACHE FILEPATH "" FORCE)
+    set(MBEDCRYPTO_LIBRARY "${MBEDCRYPTO_LIBRARY}" CACHE FILEPATH "" FORCE)
+    set(MBEDTFPSACRYPTO_LIBRARY "MBEDTFPSACRYPTO_LIBRARY-NOTFOUND" CACHE FILEPATH "" FORCE)
+    set(MBEDTLS_LIBRARIES "${MBEDTLS_LIBRARY};${MBEDX509_LIBRARY};${MBEDCRYPTO_LIBRARY}" CACHE STRING "" FORCE)
+    set(MbedTLS_INCLUDE_DIR "${MBEDTLS_INCLUDE_DIR}" CACHE PATH "" FORCE)
+    set(MbedTLS_LIBRARY "${MBEDTLS_LIBRARY}" CACHE FILEPATH "" FORCE)
+    set(MbedX509_LIBRARY "${MBEDX509_LIBRARY}" CACHE FILEPATH "" FORCE)
+    set(MbedCrypto_LIBRARY "${MBEDCRYPTO_LIBRARY}" CACHE FILEPATH "" FORCE)
+
+    if(NOT TARGET MbedTLS::MbedCrypto)
+        add_library(MbedTLS::MbedCrypto STATIC IMPORTED)
+        set_target_properties(MbedTLS::MbedCrypto PROPERTIES
+            IMPORTED_LOCATION "${MBEDCRYPTO_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${MBEDTLS_INCLUDE_DIRS}"
+            INTERFACE_COMPILE_DEFINITIONS "MBEDTLS_USER_CONFIG_FILE=\"dc_unity_mbedtls_config.h\""
+        )
+    endif()
+    if(NOT TARGET MbedTLS::MbedX509)
+        add_library(MbedTLS::MbedX509 STATIC IMPORTED)
+        set_target_properties(MbedTLS::MbedX509 PROPERTIES
+            IMPORTED_LOCATION "${MBEDX509_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${MBEDTLS_INCLUDE_DIRS}"
+            INTERFACE_COMPILE_DEFINITIONS "MBEDTLS_USER_CONFIG_FILE=\"dc_unity_mbedtls_config.h\""
+            INTERFACE_LINK_LIBRARIES "MbedTLS::MbedCrypto"
+        )
+    endif()
+    if(NOT TARGET MbedTLS::MbedTLS)
+        add_library(MbedTLS::MbedTLS STATIC IMPORTED)
+        set_target_properties(MbedTLS::MbedTLS PROPERTIES
+            IMPORTED_LOCATION "${MBEDTLS_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${MBEDTLS_INCLUDE_DIRS}"
+            INTERFACE_COMPILE_DEFINITIONS "MBEDTLS_USER_CONFIG_FILE=\"dc_unity_mbedtls_config.h\""
+            INTERFACE_LINK_LIBRARIES "MbedTLS::MbedX509;MbedTLS::MbedCrypto"
+        )
+    endif()
+elseif(DC_UNITY_STATIC_OPENSSL)
     set(OPENSSL_USE_STATIC_LIBS ON CACHE BOOL "" FORCE)
     if(MSVC AND DC_UNITY_STATIC_RUNTIME)
         set(OPENSSL_MSVC_STATIC_RT ON CACHE BOOL "" FORCE)
@@ -133,6 +224,13 @@ if(DC_UNITY_ENABLE_MEDIA)
     set(NO_MEDIA OFF CACHE BOOL "" FORCE)
     set(LIBSRTP_TEST_APPS OFF CACHE BOOL "" FORCE)
     set(ENABLE_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
+    if(DC_UNITY_USE_MBEDTLS)
+        set(ENABLE_MBEDTLS ON CACHE BOOL "" FORCE)
+        set(ENABLE_OPENSSL OFF CACHE BOOL "" FORCE)
+    else()
+        set(ENABLE_MBEDTLS OFF CACHE BOOL "" FORCE)
+        set(ENABLE_OPENSSL ON CACHE BOOL "" FORCE)
+    endif()
 else()
     set(NO_MEDIA ON CACHE BOOL "" FORCE)
 endif()
@@ -140,16 +238,23 @@ set(NO_WEBSOCKET OFF CACHE BOOL "" FORCE)
 set(NO_EXAMPLES ON CACHE BOOL "" FORCE)
 set(NO_TESTS ON CACHE BOOL "" FORCE)
 set(USE_GNUTLS OFF CACHE BOOL "" FORCE)
-set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
+if(DC_UNITY_USE_MBEDTLS)
+    set(USE_MBEDTLS ON CACHE BOOL "" FORCE)
+else()
+    set(USE_MBEDTLS OFF CACHE BOOL "" FORCE)
+endif()
 set(USE_NICE OFF CACHE BOOL "" FORCE)
 set(PREFER_SYSTEM_LIB OFF CACHE BOOL "" FORCE)
 set(CAPI_STDCALL OFF CACHE BOOL "" FORCE)
 
-option(DC_UNITY_PATCH_LOCAL_SUBMODULE "Allow CMake to patch local deps/libdatachannel and deps/libjuice in-place (required patches: system-root-ca.patch, peer-stats-c-api.patch, ice-restart.patch, rtp-packetizer-fixes.patch, libjuice-mux-restart.patch)" OFF)
+option(DC_UNITY_PATCH_LOCAL_SUBMODULE "Allow CMake to patch local deps/libdatachannel and deps/libjuice in-place (required patches: system-root-ca.patch, mbedtls-win32-threading.patch, peer-stats-c-api.patch, ice-restart.patch, rtp-packetizer-fixes.patch, libjuice-mux-restart.patch)" OFF)
 
 set(_dc_required_patches "")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/system-root-ca.patch")
     list(APPEND _dc_required_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/system-root-ca.patch")
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/mbedtls-win32-threading.patch")
+    list(APPEND _dc_required_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/mbedtls-win32-threading.patch")
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/peer-stats-c-api.patch")
     list(APPEND _dc_required_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/peer-stats-c-api.patch")
@@ -186,7 +291,7 @@ if(NOT DC_UNITY_FETCH_LIBDATACHANNEL AND EXISTS "${DC_UNITY_LIBDATACHANNEL_DIR}/
         )
         if(NOT dc_patch_res EQUAL 0)
             message(FATAL_ERROR
-                "dc-unity: required patches (system-root-ca.patch, peer-stats-c-api.patch, ice-restart.patch, rtp-packetizer-fixes.patch) are not applied to ${DC_UNITY_LIBDATACHANNEL_DIR}. "
+                "dc-unity: required patches (system-root-ca.patch, mbedtls-win32-threading.patch, peer-stats-c-api.patch, ice-restart.patch, rtp-packetizer-fixes.patch) are not applied to ${DC_UNITY_LIBDATACHANNEL_DIR}. "
                 "Apply them manually, pass -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON, or pass -DDC_UNITY_FETCH_LIBDATACHANNEL=ON.")
         endif()
     endif()
@@ -245,6 +350,13 @@ endif()
 # Ensure the datachannel target is built as part of the default ALL target.
 add_custom_target(dc-unity-plugin ALL DEPENDS datachannel)
 
+if(DC_UNITY_USE_MBEDTLS AND TARGET srtp2)
+    # libsrtp2 links raw ${MBEDTLS_LIBRARIES} paths rather than MbedTLS::MbedTLS, so propagate
+    # MBEDTLS_USER_CONFIG_FILE explicitly to guarantee identical struct layouts across all TUs.
+    target_compile_definitions(srtp2 PRIVATE MBEDTLS_USER_CONFIG_FILE="dc_unity_mbedtls_config.h")
+    target_include_directories(srtp2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/mbedtls")
+endif()
+
 if(DC_UNITY_OPTIMIZE_SIZE)
     set(_dc_opt_cfg "$<CONFIG:Release,MinSizeRel>")
     if(NOT WIN32 AND NOT DC_UNITY_APPLE_EMBEDDED AND TARGET datachannel)
@@ -257,6 +369,23 @@ if(DC_UNITY_OPTIMIZE_SIZE)
                 set_source_files_properties("${_dc_src}"
                     TARGET_DIRECTORY datachannel
                     PROPERTIES COMPILE_OPTIONS "-fvisibility=default"
+                )
+            endif()
+        endforeach()
+    endif()
+
+    # Preserve full -O2/-O3 (/O2) throughput on hot packet/media paths (srtp2, usrsctp) and on
+    # Desktop/Server OpenSSL targets; apply -Oz/-Os strictly to Mbed TLS client control-plane TUs.
+    if(DC_UNITY_USE_MBEDTLS AND NOT MSVC)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            set(_dc_client_size_flag "-Oz")
+        else()
+            set(_dc_client_size_flag "-Os")
+        endif()
+        foreach(_dc_size_tgt IN ITEMS datachannel juice juice-static)
+            if(TARGET ${_dc_size_tgt})
+                target_compile_options(${_dc_size_tgt} PRIVATE
+                    "$<${_dc_opt_cfg}:${_dc_client_size_flag}>"
                 )
             endif()
         endforeach()
@@ -288,7 +417,7 @@ endif()
 
 if(DC_UNITY_ENABLE_LTO AND NOT DC_UNITY_BUILD_STATIC AND NOT DC_UNITY_APPLE_EMBEDDED AND NOT DC_UNITY_IS_UWP)
     include(CheckIPOSupported)
-    check_ipo_supported(RESULT _dc_ipo_supported OUTPUT _dc_ipo_error)
+    check_ipo_supported(RESULT _dc_ipo_supported OUTPUT _dc_ipo_error LANGUAGES C CXX)
     if(_dc_ipo_supported)
         message(STATUS "dc-unity: enabling Release/MinSizeRel LTO on datachannel shared build")
         foreach(_dc_lto_tgt IN ITEMS datachannel juice juice-static usrsctp srtp2)
@@ -327,11 +456,16 @@ if(DC_UNITY_IS_UWP)
         target_compile_options(usrsctp PRIVATE /wd4703)
     endif()
 elseif(WIN32)
-    # Static OpenSSL 3 and Windows CryptoAPI TLS chain verification on Desktop need Crypt32 and BCrypt in addition to ws2_32.
-    target_link_libraries(datachannel PRIVATE crypt32 bcrypt advapi32 user32)
+    if(DC_UNITY_USE_MBEDTLS)
+        # Static Mbed TLS 3.6 and Windows CryptoAPI TLS chain verification on Desktop need Crypt32 and BCrypt.
+        target_link_libraries(datachannel PRIVATE crypt32 bcrypt)
+    else()
+        # Static OpenSSL 3 and Windows CryptoAPI TLS chain verification on Desktop need Crypt32 and BCrypt in addition to ws2_32.
+        target_link_libraries(datachannel PRIVATE crypt32 bcrypt advapi32 user32)
+    endif()
 elseif(DC_UNITY_APPLE_EMBEDDED)
     # Static archive for Unity iOS / tvOS / visionOS ([DllImport("__Internal")]);
-    # CI merges libdatachannel.a + libjuice + libusrsctp + libsrtp2 (when enabled) + libssl.a + libcrypto.a via libtool.
+    # CI merges libdatachannel.a + libjuice + libusrsctp + libsrtp2 (when enabled) + TLS libs via ld -r + libtool.
     # Link Security and CoreFoundation for native SecTrust OS Root CA verification on wss://.
     set_target_properties(datachannel PROPERTIES
         VERSION ""
@@ -349,6 +483,12 @@ elseif(APPLE)
         INSTALL_NAME_DIR "@loader_path"
         BUILD_WITH_INSTALL_NAME_DIR ON
     )
+    if(DC_UNITY_USE_MBEDTLS)
+        target_link_libraries(datachannel PRIVATE
+            "-framework Security"
+            "-framework CoreFoundation"
+        )
+    endif()
     if(NOT DC_UNITY_BUILD_STATIC)
         target_link_options(datachannel PRIVATE
             -Wl,-exported_symbol,_rtc*
@@ -379,12 +519,13 @@ elseif(ANDROID)
             target_link_options(datachannel PRIVATE
                 "$<$<CONFIG:Release,MinSizeRel>:-Wl,--gc-sections>"
                 "$<$<CONFIG:Release,MinSizeRel>:-Wl,--icf=safe>"
+                "$<$<CONFIG:Release,MinSizeRel>:-Wl,--pack-dyn-relocs=android>"
             )
         endif()
     endif()
 elseif(UNIX)
-    # Linux x64 shared plugin: unversioned libdatachannel.so, static libstdc++/libgcc,
-    # and rtc*-only symbol visibility so static OpenSSL never collides with UnityPlayer.
+    # Linux x64/arm64 shared plugin: unversioned libdatachannel.so, static libstdc++/libgcc,
+    # and rtc*-only symbol visibility so static OpenSSL/Mbed TLS never collides with UnityPlayer.
     set_target_properties(datachannel PROPERTIES
         VERSION ""
         SOVERSION ""
@@ -406,6 +547,15 @@ elseif(UNIX)
             target_link_options(datachannel PRIVATE
                 "$<$<CONFIG:Release,MinSizeRel>:-Wl,--gc-sections>"
             )
+            if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+                find_program(_dc_lld NAMES ld.lld lld)
+                if(_dc_lld)
+                    target_link_options(datachannel PRIVATE
+                        "$<$<CONFIG:Release,MinSizeRel>:-fuse-ld=lld>"
+                        "$<$<CONFIG:Release,MinSizeRel>:-Wl,--icf=safe>"
+                    )
+                endif()
+            endif()
         endif()
     endif()
 endif()

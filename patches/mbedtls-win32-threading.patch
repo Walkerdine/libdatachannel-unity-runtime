@@ -1,0 +1,81 @@
+diff --git a/src/impl/tls.cpp b/src/impl/tls.cpp
+index ed96bc7..9bd5290 100644
+--- a/src/impl/tls.cpp
++++ b/src/impl/tls.cpp
+@@ -73,6 +73,62 @@ gnutls_datum_t make_datum(char *data, size_t size) {
+ 
+ #include <time.h>
+ 
++#if defined(_WIN32) && defined(MBEDTLS_THREADING_ALT)
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <winsock2.h>
++#include <windows.h>
++#include <mbedtls/threading.h>
++#include <cstddef>
++#include <mutex>
++#include <type_traits>
++#endif
++
++#if defined(_WIN32) && defined(MBEDTLS_THREADING_ALT)
++static_assert(sizeof(SRWLOCK) == sizeof(void *), "SRWLOCK size mismatch");
++static_assert(alignof(SRWLOCK) == alignof(void *), "SRWLOCK alignment mismatch");
++static_assert(std::is_standard_layout_v<SRWLOCK>, "SRWLOCK must be standard layout");
++static_assert(offsetof(mbedtls_threading_mutex_t, lock) == 0,
++              "mbedtls_threading_mutex_t.lock offset mismatch");
++
++extern "C" {
++
++static void win32_mutex_init(mbedtls_threading_mutex_t *mutex) {
++	if (mutex == nullptr)
++		return;
++	InitializeSRWLock(reinterpret_cast<PSRWLOCK>(&mutex->lock));
++	mutex->is_valid = 1;
++}
++
++static void win32_mutex_free(mbedtls_threading_mutex_t *mutex) {
++	if (mutex == nullptr)
++		return;
++	mutex->is_valid = 0;
++	mutex->lock = nullptr;
++}
++
++static int win32_mutex_lock(mbedtls_threading_mutex_t *mutex) {
++	if (mutex == nullptr)
++		return MBEDTLS_ERR_THREADING_BAD_INPUT_DATA;
++	if (!mutex->is_valid)
++		return MBEDTLS_ERR_THREADING_MUTEX_ERROR;
++	AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&mutex->lock));
++	return 0;
++}
++
++static int win32_mutex_unlock(mbedtls_threading_mutex_t *mutex) {
++	if (mutex == nullptr)
++		return MBEDTLS_ERR_THREADING_BAD_INPUT_DATA;
++	if (!mutex->is_valid)
++		return MBEDTLS_ERR_THREADING_MUTEX_ERROR;
++	ReleaseSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&mutex->lock));
++	return 0;
++}
++
++} // extern "C"
++#endif
++
+ namespace {
+ 
+ // Safe gmtime
+@@ -98,6 +154,13 @@ size_t my_strftme(char *buf, size_t size, const char *format, const time_t *t) {
+ namespace rtc::mbedtls {
+ 
+ void init() {
++#if defined(_WIN32) && defined(MBEDTLS_THREADING_ALT)
++	static std::once_flag sThreadingOnce;
++	std::call_once(sThreadingOnce, []() {
++		mbedtls_threading_set_alt(&win32_mutex_init, &win32_mutex_free, &win32_mutex_lock,
++		                          &win32_mutex_unlock);
++	});
++#endif
+ 	check(psa_crypto_init(), "psa_crypto_init failed.");
+ }
+ 

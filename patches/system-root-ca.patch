@@ -24,11 +24,94 @@ index f3385b4..a4ea80a 100644
  		auto webSocket = std::make_shared<WebSocket>(std::move(c));
  		webSocket->open(url);
  		return emplaceWebSocket(webSocket);
+diff --git a/src/impl/dtlstransport.cpp b/src/impl/dtlstransport.cpp
+index 04a2c7f..017be2f 100644
+--- a/src/impl/dtlstransport.cpp
++++ b/src/impl/dtlstransport.cpp
+@@ -619,16 +619,25 @@ void DtlsTransport::doRecv() {
+ int DtlsTransport::CertificateCallback(void *ctx, mbedtls_x509_crt *crt, int /*depth*/,
+                                        uint32_t *flags) {
+ 	auto this_ = static_cast<DtlsTransport *>(ctx);
+-	string fingerprint = make_fingerprint(crt, this_->mFingerprintAlgorithm);
+-	std::transform(fingerprint.begin(), fingerprint.end(), fingerprint.begin(),
+-	               [](char c) { return char(std::toupper(c)); });
++	try {
++		string fingerprint = make_fingerprint(crt, this_->mFingerprintAlgorithm);
++		std::transform(fingerprint.begin(), fingerprint.end(), fingerprint.begin(),
++		               [](char c) { return char(std::toupper(c)); });
++
++		if (!this_->mVerifierCallback(fingerprint)) {
++			if (flags) *flags |= MBEDTLS_X509_BADCERT_NOT_TRUSTED;
++			return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
++		}
+ 
+-	if (!this_->mVerifierCallback(fingerprint)) {
++		return 0;
++	} catch (const std::exception &e) {
++		PLOG_WARNING << e.what();
++		if (flags) *flags |= MBEDTLS_X509_BADCERT_NOT_TRUSTED;
++		return MBEDTLS_ERR_X509_FATAL_ERROR;
++	} catch (...) {
+ 		if (flags) *flags |= MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+-		return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
++		return MBEDTLS_ERR_X509_FATAL_ERROR;
+ 	}
+-
+-	return 0;
+ }
+ 
+ void DtlsTransport::ExportKeysCallback(void *ctx, mbedtls_ssl_key_export_type /*type*/,
+diff --git a/src/impl/tlstransport.cpp b/src/impl/tlstransport.cpp
+index c1eba76..8ed41e8 100644
+--- a/src/impl/tlstransport.cpp
++++ b/src/impl/tlstransport.cpp
+@@ -454,8 +454,8 @@ void TlsTransport::doRecv() {
+ 
+ 				if (mbedtls::check(ret, "Handshake failed")) {
+ 					PLOG_INFO << "TLS handshake finished";
+-					changeState(State::Connected);
+ 					postHandshake();
++					changeState(State::Connected);
+ 					break;
+ 				}
+ 			}
+@@ -515,10 +515,19 @@ void TlsTransport::recvPassthroughMessages(message_vector messages) {
+ 
+ int TlsTransport::WriteCallback(void *ctx, const unsigned char *buf, size_t len) {
+ 	auto *t = static_cast<TlsTransport *>(ctx);
+-	auto *b = reinterpret_cast<const byte *>(buf);
+-	t->outgoing(make_message(b, b + len));
++	try {
++		if (len > 0) {
++			auto *b = reinterpret_cast<const byte *>(buf);
++			t->outgoing(make_message(b, b + len));
++		}
++		return int(len);
+ 
+-	return int(len);
++	} catch (const std::exception &e) {
++		PLOG_WARNING << e.what();
++		return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
++	} catch (...) {
++		return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
++	}
+ }
+ 
+ int TlsTransport::ReadCallback(void *ctx, unsigned char *buf, size_t len) {
+@@ -559,6 +568,8 @@ int TlsTransport::ReadCallback(void *ctx, unsigned char *buf, size_t len) {
+ 	} catch (const std::exception &e) {
+ 		PLOG_WARNING << e.what();
+ 		return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
++	} catch (...) {
++		return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+ 	}
+ }
+ 
 diff --git a/src/impl/verifiedtlstransport.cpp b/src/impl/verifiedtlstransport.cpp
-index cc09817..9f89432 100644
+index cc09817..6900285 100644
 --- a/src/impl/verifiedtlstransport.cpp
 +++ b/src/impl/verifiedtlstransport.cpp
-@@ -6,15 +6,861 @@
+@@ -6,14 +6,1332 @@
   * file, You can obtain one at https://mozilla.org/MPL/2.0/.
   */
  
@@ -43,16 +126,24 @@ index cc09817..9f89432 100644
  #include "verifiedtlstransport.hpp"
  #include "common.hpp"
  
-+#if defined(_WIN32) && !USE_GNUTLS && !USE_MBEDTLS
++#if defined(_WIN32) && !USE_GNUTLS
 +#define DC_UNITY_WIN32_ROOT_CA 1
-+#include <openssl/x509v3.h>
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <winsock2.h>
++#include <windows.h>
 +#include <climits>
++#include <cstring>
 +#include <ios>
 +#include <memory>
 +#include <string>
 +#include <stringapiset.h>
++#include <vector>
 +#include <wincrypt.h>
 +#include <winerror.h>
++#if !USE_MBEDTLS
++#include <openssl/x509v3.h>
 +#ifdef X509_NAME
 +#undef X509_NAME
 +#endif
@@ -65,30 +156,38 @@ index cc09817..9f89432 100644
 +#ifdef PKCS7_SIGNER_INFO
 +#undef PKCS7_SIGNER_INFO
 +#endif
-+#elif defined(__APPLE__) && !USE_GNUTLS && !USE_MBEDTLS
++#endif
++#elif defined(__APPLE__) && !USE_GNUTLS
 +#include <TargetConditionals.h>
-+#if defined(TARGET_OS_OSX) && TARGET_OS_OSX
-+#define DC_UNITY_MACOS_ROOT_CA 1
++#if !USE_MBEDTLS && defined(TARGET_OS_OSX) && TARGET_OS_OSX
++#define DC_UNITY_MACOS_OPENSSL_ROOT_CA 1
 +#include <cstdlib>
 +#include <unistd.h>
-+#elif (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || \
++#elif USE_MBEDTLS || (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || \
 +      (defined(TARGET_OS_TV) && TARGET_OS_TV) || \
 +      (defined(TARGET_OS_VISION) && TARGET_OS_VISION)
-+#define DC_UNITY_APPLE_EMBEDDED_ROOT_CA 1
++#define DC_UNITY_APPLE_SECTRUST_ROOT_CA 1
 +#include <CoreFoundation/CoreFoundation.h>
 +#include <Security/Security.h>
 +#ifdef check
 +#undef check
 +#endif
++#if !USE_MBEDTLS
 +#include <openssl/x509_vfy.h>
++#endif
 +#include <climits>
 +#include <cstring>
 +#include <memory>
 +#include <string>
++#include <vector>
 +#endif
-+#elif defined(__ANDROID__) && !USE_GNUTLS && !USE_MBEDTLS
++#elif defined(__ANDROID__) && !USE_GNUTLS
 +#define DC_UNITY_ANDROID_ROOT_CA 1
++#if USE_MBEDTLS
++#include <string_view>
++#else
 +#include <openssl/x509v3.h>
++#endif
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
@@ -98,10 +197,16 @@ index cc09817..9f89432 100644
 +#include <string>
 +#include <sys/stat.h>
 +#include <vector>
-+#elif defined(__linux__) && !USE_GNUTLS && !USE_MBEDTLS
++#elif defined(__linux__) && !USE_GNUTLS
 +#define DC_UNITY_LINUX_ROOT_CA 1
++#include <cstdio>
 +#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <string>
 +#include <unistd.h>
++#include <vector>
 +#endif
 +
  #if RTC_ENABLE_WEBSOCKET
@@ -109,10 +214,45 @@ index cc09817..9f89432 100644
  namespace rtc::impl {
  
  static const string PemBeginCertificateTag = "-----BEGIN CERTIFICATE-----";
- 
-+#if defined(DC_UNITY_WIN32_ROOT_CA) || defined(DC_UNITY_APPLE_EMBEDDED_ROOT_CA)
++#if USE_MBEDTLS && (defined(DC_UNITY_ANDROID_ROOT_CA) || defined(DC_UNITY_LINUX_ROOT_CA))
++static const string PemEndCertificateTag = "-----END CERTIFICATE-----";
++#endif
++
 +namespace {
 +
++#if USE_MBEDTLS || defined(DC_UNITY_WIN32_ROOT_CA) || defined(DC_UNITY_APPLE_SECTRUST_ROOT_CA)
++static std::string normalizeHostString(const std::string &rawHost) {
++	std::string host = rawHost;
++	if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
++		host = host.substr(1, host.size() - 2);
++	}
++	// Strip an IPv6 RFC 4007/6874 zone identifier only when the prefix before '%' is an
++	// IPv6 literal (at least two ':' characters before '%', regardless of ':' inside the zone ID).
++	const auto pct = host.find('%');
++	if (pct != std::string::npos) {
++		const auto firstColon = host.find(':');
++		if (firstColon != std::string::npos && firstColon < pct) {
++			const auto secondColon = host.find(':', firstColon + 1);
++			if (secondColon != std::string::npos && secondColon < pct) {
++				host.resize(pct);
++			}
++		}
++	}
++	return host;
++}
++#endif
++
++#if defined(DC_UNITY_WIN32_ROOT_CA) || defined(DC_UNITY_APPLE_SECTRUST_ROOT_CA)
++struct DerSpan {
++	const unsigned char *data = nullptr;
++	size_t len = 0;
++};
++
++static bool derEquals(const DerSpan &a, const DerSpan &b) noexcept {
++	return a.len == b.len && (a.len == 0 || std::memcmp(a.data, b.data, a.len) == 0);
++}
++
++#if !USE_MBEDTLS
 +struct OpenSslBufDeleter {
 +	void operator()(unsigned char *ptr) const noexcept {
 +		if (ptr)
@@ -139,29 +279,10 @@ index cc09817..9f89432 100644
 +	outLen = len;
 +	return UniqueOpenSslBuf(der);
 +}
-+
-+static std::string normalizeHostString(const std::string &rawHost) {
-+	std::string host = rawHost;
-+	if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
-+		host = host.substr(1, host.size() - 2);
-+	}
-+	// Strip an IPv6 RFC 4007/6874 zone identifier only when the prefix before '%' is an
-+	// IPv6 literal (at least two ':' characters before '%', regardless of ':' inside the zone ID).
-+	const auto pct = host.find('%');
-+	if (pct != std::string::npos) {
-+		const auto firstColon = host.find(':');
-+		if (firstColon != std::string::npos && firstColon < pct) {
-+			const auto secondColon = host.find(':', firstColon + 1);
-+			if (secondColon != std::string::npos && secondColon < pct) {
-+				host.resize(pct);
-+			}
-+		}
-+	}
-+	return host;
-+}
++#endif
++#endif
 +
 +} // namespace
-+#endif
 +
 +#ifdef DC_UNITY_WIN32_ROOT_CA
 +namespace {
@@ -196,6 +317,154 @@ index cc09817..9f89432 100644
 +	return normalizeHostString(**optHost);
 +}
 +
++enum class WindowsVerifyStatus {
++	Ok,
++	DecodeFailed,
++	OutOfMemory,
++	ChainFailed,
++	HostnameMismatch,
++	PolicyCallFailed,
++	PolicyError,
++};
++
++// Backend-agnostic Windows / UWP CryptoAPI certificate chain verifier (WACK-safe).
++static WindowsVerifyStatus verifyWindowsDerChain(const DerSpan &leafDer,
++                                                 const std::vector<DerSpan> &intermediateDers,
++                                                 const optional<string> *optHost,
++                                                 DWORD &outPolicyError,
++                                                 std::string &outNormalizedHost) {
++	outPolicyError = ERROR_SUCCESS;
++	outNormalizedHost.clear();
++
++	if (!leafDer.data || leafDer.len == 0 || leafDer.len > static_cast<size_t>(INT_MAX)) {
++		return WindowsVerifyStatus::DecodeFailed;
++	}
++
++	UniqueCertContext pLeaf(CertCreateCertificateContext(
++	    X509_ASN_ENCODING, leafDer.data, static_cast<DWORD>(leafDer.len)));
++	if (!pLeaf) {
++		PLOG_WARNING << "CertCreateCertificateContext failed: " << GetLastError();
++		return WindowsVerifyStatus::OutOfMemory;
++	}
++
++	UniqueCertStore hMemStore(CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr));
++	if (!hMemStore) {
++		PLOG_WARNING << "CertOpenStore(CERT_STORE_PROV_MEMORY) failed: " << GetLastError();
++		return WindowsVerifyStatus::OutOfMemory;
++	}
++
++	for (size_t i = 0; i < intermediateDers.size(); ++i) {
++		const DerSpan &inter = intermediateDers[i];
++		if (!inter.data || inter.len == 0 || inter.len > static_cast<size_t>(INT_MAX))
++			continue;
++		if (derEquals(inter, leafDer))
++			continue;
++		if (!CertAddEncodedCertificateToStore(
++		        static_cast<HCERTSTORE>(hMemStore.get()), X509_ASN_ENCODING, inter.data,
++		        static_cast<DWORD>(inter.len), CERT_STORE_ADD_ALWAYS, nullptr)) {
++			PLOG_DEBUG << "CertAddEncodedCertificateToStore skipped intermediate #" << i
++			           << " (err=" << GetLastError() << ")";
++		}
++	}
++
++	LPSTR serverAuthOid = const_cast<LPSTR>(szOID_PKIX_KP_SERVER_AUTH);
++	CERT_CHAIN_PARA chainPara = {};
++	chainPara.cbSize = sizeof(chainPara);
++	chainPara.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
++	chainPara.RequestedUsage.Usage.cUsageIdentifier = 1;
++	chainPara.RequestedUsage.Usage.rgpszUsageIdentifier = &serverAuthOid;
++	chainPara.dwUrlRetrievalTimeout = 5000;
++
++	constexpr DWORD kChainFlags = CERT_CHAIN_CACHE_END_CERT |
++	                              CERT_CHAIN_REVOCATION_CHECK_END_CERT |
++	                              CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT;
++
++	PCCERT_CHAIN_CONTEXT rawChain = nullptr;
++	if (!CertGetCertificateChain(nullptr, pLeaf.get(), nullptr,
++	                             static_cast<HCERTSTORE>(hMemStore.get()), &chainPara, kChainFlags,
++	                             nullptr, &rawChain) ||
++	    !rawChain) {
++		PLOG_WARNING << "CertGetCertificateChain failed: " << GetLastError();
++		return WindowsVerifyStatus::ChainFailed;
++	}
++	UniqueCertChain pChain(rawChain);
++
++	const bool hadNonEmptyRawHost = optHost && optHost->has_value() && !(*optHost)->empty();
++	const std::string host = normalizeHostForTls(optHost);
++	if (hadNonEmptyRawHost && host.empty()) {
++		PLOG_WARNING << "Rejecting malformed empty TLS hostname after normalization";
++		return WindowsVerifyStatus::HostnameMismatch;
++	}
++
++	std::wstring wideHost;
++	if (!host.empty()) {
++		if (host.find('\0') != std::string::npos || host.size() > static_cast<size_t>(INT_MAX)) {
++			return WindowsVerifyStatus::HostnameMismatch;
++		}
++		const int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, host.data(),
++		                                     static_cast<int>(host.size()), nullptr, 0);
++		if (wlen <= 0) {
++			PLOG_WARNING << "MultiByteToWideChar failed for TLS hostname: " << GetLastError();
++			return WindowsVerifyStatus::HostnameMismatch;
++		}
++		wideHost.resize(static_cast<size_t>(wlen));
++		if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, host.data(),
++		                        static_cast<int>(host.size()), wideHost.data(), wlen) != wlen) {
++			return WindowsVerifyStatus::HostnameMismatch;
++		}
++	}
++
++	SSL_EXTRA_CERT_CHAIN_POLICY_PARA sslPolicyPara = {};
++	sslPolicyPara.cbSize = sizeof(sslPolicyPara);
++	sslPolicyPara.dwAuthType = AUTHTYPE_SERVER;
++	sslPolicyPara.fdwChecks = 0;
++	sslPolicyPara.pwszServerName = wideHost.empty() ? nullptr : wideHost.data();
++
++	CERT_CHAIN_POLICY_PARA policyPara = {};
++	policyPara.cbSize = sizeof(policyPara);
++	policyPara.dwFlags = CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS;
++	policyPara.pvExtraPolicyPara = &sslPolicyPara;
++
++	CERT_CHAIN_POLICY_STATUS policyStatus = {};
++	policyStatus.cbSize = sizeof(policyStatus);
++
++	if (!CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, pChain.get(), &policyPara,
++	                                      &policyStatus)) {
++		PLOG_WARNING << "CertVerifyCertificateChainPolicy failed: " << GetLastError();
++		return WindowsVerifyStatus::PolicyCallFailed;
++	}
++
++	if (policyStatus.dwError != ERROR_SUCCESS) {
++		outPolicyError = policyStatus.dwError;
++		PLOG_WARNING << "Windows TLS certificate verification failed (dwError=0x" << std::hex
++		             << policyStatus.dwError << std::dec << ", host=" << host << ")";
++		return WindowsVerifyStatus::PolicyError;
++	}
++
++	outNormalizedHost = host;
++	return WindowsVerifyStatus::Ok;
++}
++
++#if USE_MBEDTLS
++static uint32_t mapWindowsCertPolicyToMbedTlsFlag(DWORD dwError) noexcept {
++	switch (static_cast<HRESULT>(dwError)) {
++	case CERT_E_EXPIRED:
++	case CERT_E_VALIDITYPERIODNESTING:
++		return MBEDTLS_X509_BADCERT_EXPIRED;
++	case CERT_E_REVOKED:
++	case CRYPT_E_REVOKED:
++		return MBEDTLS_X509_BADCERT_REVOKED;
++	case CERT_E_CN_NO_MATCH:
++	case CERT_E_INVALID_NAME:
++		return MBEDTLS_X509_BADCERT_CN_MISMATCH;
++	case CERT_E_WRONG_USAGE:
++	case CERT_E_PURPOSE:
++		return MBEDTLS_X509_BADCERT_EXT_KEY_USAGE;
++	default:
++		return MBEDTLS_X509_BADCERT_NOT_TRUSTED;
++	}
++}
++#else
 +static int mapWindowsCertPolicyError(DWORD dwError) noexcept {
 +	switch (static_cast<HRESULT>(dwError)) {
 +	case CERT_E_EXPIRED:
@@ -245,24 +514,13 @@ index cc09817..9f89432 100644
 +			return 0;
 +		}
 +
-+		UniqueCertContext pLeaf(CertCreateCertificateContext(
-+		    X509_ASN_ENCODING, leafDer.get(), static_cast<DWORD>(leafDerLen)));
-+		if (!pLeaf) {
-+			PLOG_WARNING << "CertCreateCertificateContext failed: " << GetLastError();
-+			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_OUT_OF_MEM);
-+			return 0;
-+		}
-+
-+		UniqueCertStore hMemStore(CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr));
-+		if (!hMemStore) {
-+			PLOG_WARNING << "CertOpenStore(CERT_STORE_PROV_MEMORY) failed: " << GetLastError();
-+			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_OUT_OF_MEM);
-+			return 0;
-+		}
-+
++		std::vector<UniqueOpenSslBuf> interBufs;
++		std::vector<DerSpan> interSpans;
 +		STACK_OF(X509) *untrusted = X509_STORE_CTX_get0_untrusted(storeCtx);
 +		if (untrusted) {
 +			const int count = sk_X509_num(untrusted);
++			interBufs.reserve(static_cast<size_t>(count > 0 ? count : 0));
++			interSpans.reserve(static_cast<size_t>(count > 0 ? count : 0));
 +			for (int i = 0; i < count; ++i) {
 +				X509 *cert = sk_X509_value(untrusted, i);
 +				if (!cert || cert == leaf)
@@ -271,94 +529,39 @@ index cc09817..9f89432 100644
 +				UniqueOpenSslBuf der = encodeX509Der(cert, derLen);
 +				if (!der || derLen <= 0)
 +					continue;
-+				if (!CertAddEncodedCertificateToStore(
-+				        static_cast<HCERTSTORE>(hMemStore.get()), X509_ASN_ENCODING,
-+				        der.get(), static_cast<DWORD>(derLen), CERT_STORE_ADD_ALWAYS, nullptr)) {
-+					PLOG_DEBUG << "CertAddEncodedCertificateToStore skipped intermediate #" << i
-+					           << " (err=" << GetLastError() << ")";
-+				}
++				interSpans.push_back({der.get(), static_cast<size_t>(derLen)});
++				interBufs.push_back(std::move(der));
 +			}
 +		}
-+
-+		LPSTR serverAuthOid = const_cast<LPSTR>(szOID_PKIX_KP_SERVER_AUTH);
-+		CERT_CHAIN_PARA chainPara = {};
-+		chainPara.cbSize = sizeof(chainPara);
-+		chainPara.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
-+		chainPara.RequestedUsage.Usage.cUsageIdentifier = 1;
-+		chainPara.RequestedUsage.Usage.rgpszUsageIdentifier = &serverAuthOid;
-+		chainPara.dwUrlRetrievalTimeout = 5000;
-+
-+		constexpr DWORD kChainFlags = CERT_CHAIN_CACHE_END_CERT |
-+		                              CERT_CHAIN_REVOCATION_CHECK_END_CERT |
-+		                              CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT;
-+
-+		PCCERT_CHAIN_CONTEXT rawChain = nullptr;
-+		if (!CertGetCertificateChain(nullptr, pLeaf.get(), nullptr,
-+		                             static_cast<HCERTSTORE>(hMemStore.get()), &chainPara,
-+		                             kChainFlags, nullptr, &rawChain) ||
-+		    !rawChain) {
-+			PLOG_WARNING << "CertGetCertificateChain failed: " << GetLastError();
-+			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
-+			return 0;
-+		}
-+		UniqueCertChain pChain(rawChain);
 +
 +		const auto *optHost = static_cast<const optional<string> *>(arg);
-+		const bool hadNonEmptyRawHost = optHost && optHost->has_value() && !(*optHost)->empty();
-+		const std::string host = normalizeHostForTls(optHost);
-+		if (hadNonEmptyRawHost && host.empty()) {
-+			PLOG_WARNING << "Rejecting malformed empty TLS hostname after normalization";
-+			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_HOSTNAME_MISMATCH);
-+			return 0;
-+		}
++		DWORD policyErr = ERROR_SUCCESS;
++		std::string host;
++		const WindowsVerifyStatus status = verifyWindowsDerChain(
++		    {leafDer.get(), static_cast<size_t>(leafDerLen)}, interSpans, optHost, policyErr, host);
 +
-+		std::wstring wideHost;
-+		if (!host.empty()) {
-+			if (host.find('\0') != std::string::npos ||
-+			    host.size() > static_cast<size_t>(INT_MAX)) {
-+				X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_HOSTNAME_MISMATCH);
-+				return 0;
++		if (status != WindowsVerifyStatus::Ok) {
++			int opensslErr = X509_V_ERR_APPLICATION_VERIFICATION;
++			switch (status) {
++			case WindowsVerifyStatus::DecodeFailed:
++				opensslErr = X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY;
++				break;
++			case WindowsVerifyStatus::OutOfMemory:
++				opensslErr = X509_V_ERR_OUT_OF_MEM;
++				break;
++			case WindowsVerifyStatus::ChainFailed:
++				opensslErr = X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;
++				break;
++			case WindowsVerifyStatus::HostnameMismatch:
++				opensslErr = X509_V_ERR_HOSTNAME_MISMATCH;
++				break;
++			case WindowsVerifyStatus::PolicyError:
++				opensslErr = mapWindowsCertPolicyError(policyErr);
++				break;
++			default:
++				opensslErr = X509_V_ERR_APPLICATION_VERIFICATION;
++				break;
 +			}
-+			const int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, host.data(),
-+			                                     static_cast<int>(host.size()), nullptr, 0);
-+			if (wlen <= 0) {
-+				PLOG_WARNING << "MultiByteToWideChar failed for TLS hostname: " << GetLastError();
-+				X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_HOSTNAME_MISMATCH);
-+				return 0;
-+			}
-+			wideHost.resize(static_cast<size_t>(wlen));
-+			if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, host.data(),
-+			                        static_cast<int>(host.size()), wideHost.data(), wlen) != wlen) {
-+				X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_HOSTNAME_MISMATCH);
-+				return 0;
-+			}
-+		}
-+
-+		SSL_EXTRA_CERT_CHAIN_POLICY_PARA sslPolicyPara = {};
-+		sslPolicyPara.cbSize = sizeof(sslPolicyPara);
-+		sslPolicyPara.dwAuthType = AUTHTYPE_SERVER;
-+		sslPolicyPara.fdwChecks = 0;
-+		sslPolicyPara.pwszServerName = wideHost.empty() ? nullptr : wideHost.data();
-+
-+		CERT_CHAIN_POLICY_PARA policyPara = {};
-+		policyPara.cbSize = sizeof(policyPara);
-+		policyPara.dwFlags = CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS;
-+		policyPara.pvExtraPolicyPara = &sslPolicyPara;
-+
-+		CERT_CHAIN_POLICY_STATUS policyStatus = {};
-+		policyStatus.cbSize = sizeof(policyStatus);
-+
-+		if (!CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, pChain.get(), &policyPara,
-+		                                      &policyStatus)) {
-+			PLOG_WARNING << "CertVerifyCertificateChainPolicy failed: " << GetLastError();
-+			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
-+			return 0;
-+		}
-+
-+		if (policyStatus.dwError != ERROR_SUCCESS) {
-+			const int opensslErr = mapWindowsCertPolicyError(policyStatus.dwError);
-+			PLOG_WARNING << "Windows TLS certificate verification failed (dwError=0x" << std::hex
-+			             << policyStatus.dwError << std::dec << ", host=" << host << ")";
 +			X509_STORE_CTX_set_error(storeCtx, opensslErr);
 +			return 0;
 +		}
@@ -400,9 +603,10 @@ index cc09817..9f89432 100644
 +		return 0;
 +	}
 +}
++#endif
 +
 +} // namespace
-+#elif defined(DC_UNITY_APPLE_EMBEDDED_ROOT_CA)
++#elif defined(DC_UNITY_APPLE_SECTRUST_ROOT_CA)
 +namespace {
 +
 +template <typename T> class CFRef {
@@ -444,20 +648,105 @@ index cc09817..9f89432 100644
 +	T mRef = nullptr;
 +};
 +
-+static CFRef<SecCertificateRef> x509ToSecCertificate(X509 *cert) noexcept {
-+	int derLen = 0;
-+	UniqueOpenSslBuf der = encodeX509Der(cert, derLen);
-+	if (!der || derLen <= 0)
++static CFRef<SecCertificateRef> derToSecCertificate(const DerSpan &der) noexcept {
++	if (!der.data || der.len == 0 || der.len > static_cast<size_t>(INT_MAX))
 +		return {};
 +
 +	CFRef<CFDataRef> data(
-+	    CFDataCreate(kCFAllocatorDefault, der.get(), static_cast<CFIndex>(derLen)));
++	    CFDataCreate(kCFAllocatorDefault, der.data, static_cast<CFIndex>(der.len)));
 +	if (!data)
 +		return {};
 +
 +	return CFRef<SecCertificateRef>(SecCertificateCreateWithData(kCFAllocatorDefault, data.get()));
 +}
 +
++// Backend-agnostic Apple SecTrust certificate chain verifier (iOS / tvOS / visionOS / macOS).
++static bool verifyAppleDerChain(const DerSpan &leafDer,
++                                const std::vector<DerSpan> &intermediateDers,
++                                const std::string &host) {
++	CFRef<SecCertificateRef> leafCert = derToSecCertificate(leafDer);
++	if (!leafCert) {
++		PLOG_WARNING << "Apple TLS certificate verification failed: could not decode leaf DER";
++		return false;
++	}
++
++	CFRef<CFMutableArrayRef> certArray(
++	    CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks));
++	if (!certArray)
++		return false;
++	CFArrayAppendValue(certArray.get(), leafCert.get());
++
++	for (size_t i = 0; i < intermediateDers.size(); ++i) {
++		const DerSpan &inter = intermediateDers[i];
++		if (!inter.data || inter.len == 0 || derEquals(inter, leafDer))
++			continue;
++		CFRef<SecCertificateRef> interCert = derToSecCertificate(inter);
++		if (!interCert) {
++			PLOG_DEBUG << "Skipping unparseable intermediate certificate #" << i;
++			continue;
++		}
++		CFArrayAppendValue(certArray.get(), interCert.get());
++	}
++
++	if (host.empty() || host.find('\0') != std::string::npos ||
++	    host.size() > static_cast<size_t>(INT_MAX)) {
++		PLOG_WARNING << "Apple TLS certificate verification failed: missing or invalid hostname";
++		return false;
++	}
++
++	CFRef<CFStringRef> cfHost(CFStringCreateWithBytes(
++	    kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(host.data()),
++	    static_cast<CFIndex>(host.size()), kCFStringEncodingUTF8, false));
++	if (!cfHost) {
++		PLOG_WARNING << "Apple TLS certificate verification failed: invalid UTF-8 hostname";
++		return false;
++	}
++
++	CFRef<SecPolicyRef> policy(SecPolicyCreateSSL(true, cfHost.get()));
++	if (!policy) {
++		PLOG_WARNING << "SecPolicyCreateSSL failed";
++		return false;
++	}
++
++	CFRef<SecTrustRef> trust;
++	const OSStatus trustStatus =
++	    SecTrustCreateWithCertificates(certArray.get(), policy.get(), trust.put());
++	if (trustStatus != errSecSuccess || !trust) {
++		PLOG_WARNING << "SecTrustCreateWithCertificates failed (status="
++		             << static_cast<long>(trustStatus) << ")";
++		return false;
++	}
++
++	CFRef<CFErrorRef> cfError;
++	const bool ok = SecTrustEvaluateWithError(trust.get(), cfError.put());
++	if (!ok) {
++		std::string errDesc;
++		if (cfError) {
++			CFRef<CFStringRef> desc(CFErrorCopyDescription(cfError.get()));
++			if (desc) {
++				const CFIndex len = CFStringGetLength(desc.get());
++				const CFIndex maxBytes =
++				    CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8);
++				if (maxBytes >= 0 && maxBytes < 65536) {
++					const CFIndex maxSize = maxBytes + 1;
++					std::string buf(static_cast<size_t>(maxSize), '\0');
++					if (CFStringGetCString(desc.get(), buf.data(), maxSize,
++					                       kCFStringEncodingUTF8)) {
++						buf.resize(std::strlen(buf.c_str()));
++						errDesc = std::move(buf);
++					}
++				}
++			}
++		}
++		PLOG_WARNING << "Apple TLS certificate verification failed (host=" << host
++		             << (errDesc.empty() ? "" : ", error=" + errDesc) << ")";
++		return false;
++	}
++
++	return true;
++}
++
++#if !USE_MBEDTLS
 +static std::string resolvePeerHostForApple(X509_STORE_CTX *storeCtx, void *arg) {
 +	const char *rawHost = nullptr;
 +	const int sslExIdx = SSL_get_ex_data_X509_STORE_CTX_idx();
@@ -498,23 +787,20 @@ index cc09817..9f89432 100644
 +			return 0;
 +		}
 +
-+		CFRef<SecCertificateRef> leafCert = x509ToSecCertificate(leaf);
-+		if (!leafCert) {
++		int leafDerLen = 0;
++		UniqueOpenSslBuf leafDer = encodeX509Der(leaf, leafDerLen);
++		if (!leafDer || leafDerLen <= 0) {
 +			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY);
 +			return 0;
 +		}
 +
-+		CFRef<CFMutableArrayRef> certArray(
-+		    CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks));
-+		if (!certArray) {
-+			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_OUT_OF_MEM);
-+			return 0;
-+		}
-+		CFArrayAppendValue(certArray.get(), leafCert.get());
-+
++		std::vector<UniqueOpenSslBuf> interBufs;
++		std::vector<DerSpan> interSpans;
 +		STACK_OF(X509) *untrusted = X509_STORE_CTX_get0_untrusted(storeCtx);
 +		if (untrusted) {
 +			const int count = sk_X509_num(untrusted);
++			interBufs.reserve(static_cast<size_t>(count > 0 ? count : 0));
++			interSpans.reserve(static_cast<size_t>(count > 0 ? count : 0));
 +			for (int i = 0; i < count; ++i) {
 +				X509 *cert = sk_X509_value(untrusted, i);
 +				if (!cert || cert == leaf)
@@ -524,72 +810,18 @@ index cc09817..9f89432 100644
 +				ERR_pop_to_mark();
 +				if (cmp == 0)
 +					continue;
-+				CFRef<SecCertificateRef> interCert = x509ToSecCertificate(cert);
-+				if (!interCert) {
-+					PLOG_DEBUG << "Skipping unparseable intermediate certificate #" << i;
++				int derLen = 0;
++				UniqueOpenSslBuf der = encodeX509Der(cert, derLen);
++				if (!der || derLen <= 0)
 +					continue;
-+				}
-+				CFArrayAppendValue(certArray.get(), interCert.get());
++				interSpans.push_back({der.get(), static_cast<size_t>(derLen)});
++				interBufs.push_back(std::move(der));
 +			}
 +		}
 +
 +		const std::string host = resolvePeerHostForApple(storeCtx, arg);
-+		if (host.empty() || host.find('\0') != std::string::npos ||
-+		    host.size() > static_cast<size_t>(INT_MAX)) {
-+			PLOG_WARNING << "Apple TLS certificate verification failed: missing or invalid hostname";
-+			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
-+			return 0;
-+		}
-+
-+		CFRef<CFStringRef> cfHost(CFStringCreateWithBytes(
-+		    kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(host.data()),
-+		    static_cast<CFIndex>(host.size()), kCFStringEncodingUTF8, false));
-+		if (!cfHost) {
-+			PLOG_WARNING << "Apple TLS certificate verification failed: invalid UTF-8 hostname";
-+			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
-+			return 0;
-+		}
-+
-+		CFRef<SecPolicyRef> policy(SecPolicyCreateSSL(true, cfHost.get()));
-+		if (!policy) {
-+			PLOG_WARNING << "SecPolicyCreateSSL failed";
-+			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
-+			return 0;
-+		}
-+
-+		CFRef<SecTrustRef> trust;
-+		const OSStatus trustStatus =
-+		    SecTrustCreateWithCertificates(certArray.get(), policy.get(), trust.put());
-+		if (trustStatus != errSecSuccess || !trust) {
-+			PLOG_WARNING << "SecTrustCreateWithCertificates failed (status="
-+			             << static_cast<long>(trustStatus) << ")";
-+			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
-+			return 0;
-+		}
-+
-+		CFRef<CFErrorRef> cfError;
-+		const bool ok = SecTrustEvaluateWithError(trust.get(), cfError.put());
-+		if (!ok) {
-+			std::string errDesc;
-+			if (cfError) {
-+				CFRef<CFStringRef> desc(CFErrorCopyDescription(cfError.get()));
-+				if (desc) {
-+					const CFIndex len = CFStringGetLength(desc.get());
-+					const CFIndex maxBytes =
-+					    CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8);
-+					if (maxBytes >= 0 && maxBytes < 65536) {
-+						const CFIndex maxSize = maxBytes + 1;
-+						std::string buf(static_cast<size_t>(maxSize), '\0');
-+						if (CFStringGetCString(desc.get(), buf.data(), maxSize,
-+						                       kCFStringEncodingUTF8)) {
-+							buf.resize(std::strlen(buf.c_str()));
-+							errDesc = std::move(buf);
-+						}
-+					}
-+				}
-+			}
-+			PLOG_WARNING << "Apple TLS certificate verification failed (host=" << host
-+			             << (errDesc.empty() ? "" : ", error=" + errDesc) << ")";
++		if (!verifyAppleDerChain({leafDer.get(), static_cast<size_t>(leafDerLen)}, interSpans,
++		                         host)) {
 +			X509_STORE_CTX_set_error(storeCtx, X509_V_ERR_APPLICATION_VERIFICATION);
 +			return 0;
 +		}
@@ -606,9 +838,10 @@ index cc09817..9f89432 100644
 +		return 0;
 +	}
 +}
++#endif
 +
 +} // namespace
-+#elif defined(DC_UNITY_MACOS_ROOT_CA)
++#elif defined(DC_UNITY_MACOS_OPENSSL_ROOT_CA)
 +namespace {
 +
 +static bool isReadableFile(const char *path) {
@@ -666,6 +899,159 @@ index cc09817..9f89432 100644
 +};
 +using UniqueFile = std::unique_ptr<std::FILE, FileDeleter>;
 +
++static bool readFileBounded(const char *path, size_t maxBytes, std::vector<unsigned char> &out) {
++	out.clear();
++	UniqueFile fp(std::fopen(path, "rb"));
++	if (!fp)
++		return false;
++
++	unsigned char chunk[4096];
++	size_t n = 0;
++	while ((n = std::fread(chunk, 1, sizeof(chunk), fp.get())) > 0) {
++		if (out.size() + n > maxBytes) {
++			out.clear();
++			return false;
++		}
++		out.insert(out.end(), chunk, chunk + n);
++	}
++	if (std::ferror(fp.get()) || out.empty()) {
++		out.clear();
++		return false;
++	}
++	return true;
++}
++
++#if USE_MBEDTLS
++static size_t parsePemBlocksOrDerMbedTls(const std::vector<unsigned char> &buf,
++                                         mbedtls_x509_crt *chain) {
++	if (!chain || buf.empty())
++		return 0;
++
++	const std::string_view view(reinterpret_cast<const char *>(buf.data()), buf.size());
++	size_t parsedCount = 0;
++	size_t pos = 0;
++
++	while (pos < view.size()) {
++		const size_t beginPos = view.find(PemBeginCertificateTag, pos);
++		if (beginPos == std::string_view::npos)
++			break;
++		const size_t endPos =
++		    view.find(PemEndCertificateTag, beginPos + PemBeginCertificateTag.size());
++		if (endPos == std::string_view::npos)
++			break;
++		const size_t blockEnd = endPos + PemEndCertificateTag.size();
++		std::string pemBlock(view.substr(beginPos, blockEnd - beginPos));
++		pemBlock.push_back('\n');
++		if (mbedtls_x509_crt_parse(chain, reinterpret_cast<const unsigned char *>(pemBlock.c_str()),
++		                           pemBlock.size() + 1) == 0) {
++			++parsedCount;
++		}
++		pos = blockEnd;
++	}
++
++	if (parsedCount == 0) {
++		if (mbedtls_x509_crt_parse_der(chain, buf.data(), buf.size()) == 0) {
++			++parsedCount;
++		}
++	}
++
++	return parsedCount;
++}
++
++static size_t loadAndroidCertsFromDirMbedTls(const std::string &dirPath, mbedtls_x509_crt *chain) {
++	constexpr size_t kMaxCertFileSize = 131072;
++
++	UniqueDir dir(opendir(dirPath.c_str()));
++	if (!dir)
++		return 0;
++
++	size_t loadedTotal = 0;
++	std::vector<unsigned char> buf;
++	while (const struct dirent *entry = readdir(dir.get())) {
++		if (!entry->d_name[0] || std::strcmp(entry->d_name, ".") == 0 ||
++		    std::strcmp(entry->d_name, "..") == 0) {
++			continue;
++		}
++
++		std::string fullPath = dirPath;
++		if (!fullPath.empty() && fullPath.back() != '/')
++			fullPath.push_back('/');
++		fullPath += entry->d_name;
++
++		// Do not filter on entry->d_type (reports DT_UNKNOWN on Android 15+ bind mounts).
++		struct stat st = {};
++		if (stat(fullPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
++			continue;
++		if (st.st_size <= 0 || st.st_size > static_cast<decltype(st.st_size)>(kMaxCertFileSize))
++			continue;
++
++		if (!readFileBounded(fullPath.c_str(), kMaxCertFileSize, buf))
++			continue;
++
++		loadedTotal += parsePemBlocksOrDerMbedTls(buf, chain);
++	}
++
++	return loadedTotal;
++}
++
++static mbedtls_x509_crt *getCachedAndroidRootCertsMbedTls() {
++	static std::once_flag sOnce;
++	static mbedtls_x509_crt *sRoots = nullptr;
++	std::call_once(sOnce, []() {
++		// Immortal heap cache avoids static-destructor races with background worker threads at exit.
++		auto *chain = new mbedtls_x509_crt;
++		mbedtls_x509_crt_init(chain);
++		size_t loaded = 0;
++		try {
++			// Scan Conscrypt Mainline APEX store first (Android 14+). Never merge /system onto
++			// a non-empty APEX store so Mainline-revoked CAs are never resurrected.
++			constexpr const char *kConscryptCaDir = "/apex/com.android.conscrypt/cacerts";
++			constexpr const char *kDefaultSystemCaDir = "/system/etc/security/cacerts";
++
++			loaded = loadAndroidCertsFromDirMbedTls(kConscryptCaDir, chain);
++			if (loaded > 0) {
++				PLOG_DEBUG << "Loaded " << loaded << " Android root CA certificates from "
++				           << kConscryptCaDir;
++			} else {
++				const char *androidRoot = std::getenv("ANDROID_ROOT");
++				std::string fallbackDir = kDefaultSystemCaDir;
++				if (androidRoot && androidRoot[0] != '\0') {
++					std::string root(androidRoot);
++					while (root.size() > 1 && root.back() == '/')
++						root.pop_back();
++					fallbackDir = (root == "/") ? "/etc/security/cacerts"
++					                            : (root + "/etc/security/cacerts");
++				}
++
++				loaded = loadAndroidCertsFromDirMbedTls(fallbackDir, chain);
++				if (loaded == 0 && fallbackDir != kDefaultSystemCaDir) {
++					fallbackDir = kDefaultSystemCaDir;
++					loaded = loadAndroidCertsFromDirMbedTls(fallbackDir, chain);
++				}
++
++				if (loaded > 0) {
++					PLOG_DEBUG << "Loaded " << loaded << " Android root CA certificates from "
++					           << fallbackDir;
++				} else {
++					PLOG_WARNING << "No Android system root CA certificates found";
++				}
++			}
++		} catch (const std::exception &e) {
++			PLOG_WARNING << "Failed to load Android system root CA certificates: " << e.what();
++		} catch (...) {
++			PLOG_WARNING << "Unknown error loading Android system root CA certificates";
++		}
++
++		if (loaded > 0) {
++			sRoots = chain;
++		} else {
++			mbedtls_x509_crt_free(chain);
++			delete chain;
++		}
++	});
++	return sRoots;
++}
++#else
 +struct BioDeleter {
 +	void operator()(BIO *bio) const noexcept {
 +		if (bio)
@@ -701,6 +1087,7 @@ index cc09817..9f89432 100644
 +		return 0;
 +
 +	size_t loadedTotal = 0;
++	std::vector<unsigned char> buf;
 +	while (const struct dirent *entry = readdir(dir.get())) {
 +		if (!entry->d_name[0] || std::strcmp(entry->d_name, ".") == 0 ||
 +		    std::strcmp(entry->d_name, "..") == 0) {
@@ -719,23 +1106,7 @@ index cc09817..9f89432 100644
 +		if (st.st_size <= 0 || st.st_size > static_cast<decltype(st.st_size)>(kMaxCertFileSize))
 +			continue;
 +
-+		UniqueFile fp(std::fopen(fullPath.c_str(), "rb"));
-+		if (!fp)
-+			continue;
-+
-+		std::vector<unsigned char> buf;
-+		buf.reserve(static_cast<size_t>(st.st_size));
-+		unsigned char chunk[4096];
-+		size_t n = 0;
-+		bool oversized = false;
-+		while ((n = std::fread(chunk, 1, sizeof(chunk), fp.get())) > 0) {
-+			if (buf.size() + n > kMaxCertFileSize) {
-+				oversized = true;
-+				break;
-+			}
-+			buf.insert(buf.end(), chunk, chunk + n);
-+		}
-+		if (oversized || std::ferror(fp.get()) || buf.empty())
++		if (!readFileBounded(fullPath.c_str(), kMaxCertFileSize, buf))
 +			continue;
 +
 +		UniqueBio bio(BIO_new_mem_buf(buf.data(), static_cast<int>(buf.size())));
@@ -834,6 +1205,7 @@ index cc09817..9f89432 100644
 +		ERR_clear_error();
 +	}
 +}
++#endif
 +
 +} // namespace
 +#elif defined(DC_UNITY_LINUX_ROOT_CA)
@@ -843,6 +1215,92 @@ index cc09817..9f89432 100644
 +	return path && path[0] != '\0' && access(path, R_OK) == 0;
 +}
 +
++static const char *const kLinuxCaFiles[] = {
++    "/etc/ssl/certs/ca-certificates.crt",
++    "/etc/pki/tls/certs/ca-bundle.crt",
++    "/etc/ssl/ca-bundle.pem",
++    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
++    "/etc/ssl/cert.pem",
++};
++
++#if USE_MBEDTLS
++struct FileDeleter {
++	void operator()(std::FILE *fp) const noexcept {
++		if (fp)
++			std::fclose(fp);
++	}
++};
++using UniqueFile = std::unique_ptr<std::FILE, FileDeleter>;
++
++static size_t loadPemBundleIntoMbedTlsChain(const char *filePath, mbedtls_x509_crt *chain) {
++	if (!filePath || !chain)
++		return 0;
++
++	constexpr size_t kMaxBundleSize = 8 * 1024 * 1024;
++	UniqueFile fp(std::fopen(filePath, "rb"));
++	if (!fp)
++		return 0;
++
++	std::string content;
++	char chunk[8192];
++	size_t n = 0;
++	while ((n = std::fread(chunk, 1, sizeof(chunk), fp.get())) > 0) {
++		if (content.size() + n > kMaxBundleSize)
++			return 0;
++		content.append(chunk, n);
++	}
++	if (std::ferror(fp.get()) || content.empty())
++		return 0;
++
++	size_t parsedCount = 0;
++	size_t pos = 0;
++	while (pos < content.size()) {
++		const size_t beginPos = content.find(PemBeginCertificateTag, pos);
++		if (beginPos == std::string::npos)
++			break;
++		const size_t endPos =
++		    content.find(PemEndCertificateTag, beginPos + PemBeginCertificateTag.size());
++		if (endPos == std::string::npos)
++			break;
++		const size_t blockEnd = endPos + PemEndCertificateTag.size();
++		std::string pemBlock = content.substr(beginPos, blockEnd - beginPos);
++		pemBlock.push_back('\n');
++		if (mbedtls_x509_crt_parse(chain, reinterpret_cast<const unsigned char *>(pemBlock.c_str()),
++		                           pemBlock.size() + 1) == 0) {
++			++parsedCount;
++		}
++		pos = blockEnd;
++	}
++	return parsedCount;
++}
++
++static mbedtls_x509_crt *getCachedLinuxRootCertsMbedTls() {
++	static std::once_flag sOnce;
++	static mbedtls_x509_crt *sRoots = nullptr;
++	std::call_once(sOnce, []() {
++		auto *chain = new mbedtls_x509_crt;
++		mbedtls_x509_crt_init(chain);
++		size_t loaded = 0;
++		for (const char *caFile : kLinuxCaFiles) {
++			if (!isReadableFile(caFile))
++				continue;
++			loaded = loadPemBundleIntoMbedTlsChain(caFile, chain);
++			if (loaded > 0) {
++				PLOG_DEBUG << "Loaded " << loaded << " Linux root CA certificates from " << caFile;
++				break;
++			}
++		}
++		if (loaded > 0) {
++			sRoots = chain;
++		} else {
++			PLOG_WARNING << "No Linux system root CA bundle found for Mbed TLS";
++			mbedtls_x509_crt_free(chain);
++			delete chain;
++		}
++	});
++	return sRoots;
++}
++#else
 +static bool isReadableDir(const char *path) {
 +	return path && path[0] != '\0' && access(path, R_OK | X_OK) == 0;
 +}
@@ -853,14 +1311,6 @@ index cc09817..9f89432 100644
 +	// Respect explicit user overrides already honored by SSL_CTX_set_default_verify_paths().
 +	if (isReadableFile(std::getenv("SSL_CERT_FILE")) || isReadableDir(std::getenv("SSL_CERT_DIR")))
 +		return;
-+
-+	static const char *const kLinuxCaFiles[] = {
-+	    "/etc/ssl/certs/ca-certificates.crt",
-+	    "/etc/pki/tls/certs/ca-bundle.crt",
-+	    "/etc/ssl/ca-bundle.pem",
-+	    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-+	    "/etc/ssl/cert.pem",
-+	};
 +
 +	const char *foundFile = nullptr;
 +	for (const char *caFile : kLinuxCaFiles) {
@@ -883,14 +1333,167 @@ index cc09817..9f89432 100644
 +		ERR_pop_to_mark();
 +	}
 +}
++#endif
 +
 +} // namespace
 +#endif
 +
++#if USE_MBEDTLS && (defined(DC_UNITY_WIN32_ROOT_CA) || defined(DC_UNITY_APPLE_SECTRUST_ROOT_CA))
++int VerifiedTlsTransport::OsCertVerifyCallback(void *ctx, mbedtls_x509_crt *crt, int depth,
++                                               uint32_t *flags) {
++	auto *self = static_cast<VerifiedTlsTransport *>(ctx);
++	if (!self || !crt || !crt->raw.p || crt->raw.len == 0) {
++		if (flags)
++			*flags |= MBEDTLS_X509_BADCERT_NOT_TRUSTED;
++		return MBEDTLS_ERR_X509_FATAL_ERROR;
++	}
++
++	constexpr size_t kMaxIntermediates = 16;
++	constexpr size_t kMaxCertDerBytes = 65536;
++
++	try {
++		if (depth > 0) {
++			if (self->mPeerIntermediates.size() < kMaxIntermediates &&
++			    crt->raw.len <= kMaxCertDerBytes) {
++				self->mPeerIntermediates.emplace_back(crt->raw.p, crt->raw.p + crt->raw.len);
++			}
++			if (flags)
++				*flags = 0;
++			return 0;
++		}
++
++		// depth == 0: verify complete chain (leaf + collected intermediates + any remaining crt->next).
++		self->mOsVerifyPassed = false;
++		const DerSpan leafDer{crt->raw.p, crt->raw.len};
++
++		std::vector<DerSpan> intermediates;
++		intermediates.reserve(self->mPeerIntermediates.size() + 4);
++		auto appendUniqueIntermediate = [&](const DerSpan &cand) {
++			if (!cand.data || cand.len == 0 || cand.len > kMaxCertDerBytes)
++				return;
++			if (intermediates.size() >= kMaxIntermediates || derEquals(cand, leafDer))
++				return;
++			for (const DerSpan &existing : intermediates) {
++				if (derEquals(existing, cand))
++					return;
++			}
++			intermediates.push_back(cand);
++		};
++
++		for (const auto &buf : self->mPeerIntermediates) {
++			appendUniqueIntermediate({buf.data(), buf.size()});
++		}
++		for (const mbedtls_x509_crt *next = crt->next; next != nullptr; next = next->next) {
++			if (next->raw.p && next->raw.len > 0)
++				appendUniqueIntermediate({next->raw.p, next->raw.len});
++		}
++
++#ifdef DC_UNITY_WIN32_ROOT_CA
++		DWORD policyErr = ERROR_SUCCESS;
++		std::string normalizedHost;
++		const WindowsVerifyStatus status =
++		    verifyWindowsDerChain(leafDer, intermediates, &self->mHost, policyErr, normalizedHost);
++		self->mPeerIntermediates.clear();
++
++		if (status != WindowsVerifyStatus::Ok) {
++			if (flags) {
++				if (status == WindowsVerifyStatus::HostnameMismatch)
++					*flags |= MBEDTLS_X509_BADCERT_CN_MISMATCH;
++				else if (status == WindowsVerifyStatus::PolicyError)
++					*flags |= mapWindowsCertPolicyToMbedTlsFlag(policyErr);
++				else
++					*flags |= MBEDTLS_X509_BADCERT_NOT_TRUSTED;
++			}
++			return MBEDTLS_ERR_X509_FATAL_ERROR;
++		}
++#elif defined(DC_UNITY_APPLE_SECTRUST_ROOT_CA)
++		const std::string host = (self->mHost && !self->mHost->empty())
++		                             ? normalizeHostString(*self->mHost)
++		                             : std::string{};
++		const bool ok = verifyAppleDerChain(leafDer, intermediates, host);
++		self->mPeerIntermediates.clear();
++
++		if (!ok) {
++			if (flags)
++				*flags |= MBEDTLS_X509_BADCERT_NOT_TRUSTED;
++			return MBEDTLS_ERR_X509_FATAL_ERROR;
++		}
++#endif
++
++		self->mOsVerifyPassed = true;
++		if (flags)
++			*flags = 0;
++		return 0;
++	} catch (const std::exception &e) {
++		PLOG_ERROR << "OS TLS certificate verification exception: " << e.what();
++		self->mOsVerifyPassed = false;
++		self->mPeerIntermediates.clear();
++		if (flags)
++			*flags |= MBEDTLS_X509_BADCERT_NOT_TRUSTED;
++		return MBEDTLS_ERR_X509_FATAL_ERROR;
++	} catch (...) {
++		PLOG_ERROR << "Unknown exception in OS TLS certificate verification";
++		self->mOsVerifyPassed = false;
++		self->mPeerIntermediates.clear();
++		if (flags)
++			*flags |= MBEDTLS_X509_BADCERT_NOT_TRUSTED;
++		return MBEDTLS_ERR_X509_FATAL_ERROR;
++	}
++}
++#endif
+ 
  VerifiedTlsTransport::VerifiedTlsTransport(
      variant<shared_ptr<TcpTransport>, shared_ptr<HttpProxyTransport>> lower, string host,
-     certificate_ptr certificate, state_callback callback, [[maybe_unused]] optional<string> cacert)
-@@ -60,6 +906,35 @@ VerifiedTlsTransport::VerifiedTlsTransport(
+@@ -28,6 +1346,16 @@ VerifiedTlsTransport::VerifiedTlsTransport(
+ 	mbedtls_ssl_conf_authmode(&mConf, MBEDTLS_SSL_VERIFY_REQUIRED);
+ 	mbedtls_x509_crt_init(&mCaCert);
+ 	try {
++		if (mHost && !mHost->empty()) {
++			const std::string normalizedHost = normalizeHostString(*mHost);
++			if (normalizedHost.empty() || normalizedHost.find('\0') != std::string::npos) {
++				throw std::invalid_argument("Invalid TLS hostname for certificate verification");
++			}
++			if (normalizedHost != *mHost) {
++				mbedtls::check(mbedtls_ssl_set_hostname(&mSsl, normalizedHost.c_str()));
++			}
++		}
++
+ 		if (cacert) {
+ 			if (cacert->find(PemBeginCertificateTag) == string::npos) {
+ 				// *cacert is a file path
+@@ -40,6 +1368,31 @@ VerifiedTlsTransport::VerifiedTlsTransport(
+ 			}
+ 			mbedtls_ssl_conf_ca_chain(&mConf, &mCaCert, NULL);
+ 		}
++#if defined(DC_UNITY_WIN32_ROOT_CA) || defined(DC_UNITY_APPLE_SECTRUST_ROOT_CA)
++		else {
++			mUseOsVerify = true;
++			mOsVerifyPassed = false;
++			mbedtls_ssl_conf_authmode(&mConf, MBEDTLS_SSL_VERIFY_OPTIONAL);
++			mbedtls_ssl_conf_verify(&mConf, &VerifiedTlsTransport::OsCertVerifyCallback, this);
++		}
++#elif defined(DC_UNITY_ANDROID_ROOT_CA)
++		else {
++			if (mbedtls_x509_crt *roots = getCachedAndroidRootCertsMbedTls()) {
++				mbedtls_ssl_conf_ca_chain(&mConf, roots, NULL);
++			}
++		}
++#elif defined(DC_UNITY_LINUX_ROOT_CA)
++		else {
++			const char *envCaFile = std::getenv("SSL_CERT_FILE");
++			if (isReadableFile(envCaFile)) {
++				if (loadPemBundleIntoMbedTlsChain(envCaFile, &mCaCert) > 0) {
++					mbedtls_ssl_conf_ca_chain(&mConf, &mCaCert, NULL);
++				}
++			} else if (mbedtls_x509_crt *roots = getCachedLinuxRootCertsMbedTls()) {
++				mbedtls_ssl_conf_ca_chain(&mConf, roots, NULL);
++			}
++		}
++#endif
+ 	} catch (...) {
+ 		mbedtls_x509_crt_free(&mCaCert);
+ 		throw;
+@@ -60,6 +1413,35 @@ VerifiedTlsTransport::VerifiedTlsTransport(
  			}
  		}
  	}
@@ -902,7 +1505,7 @@ index cc09817..9f89432 100644
 +		    mCtx, &windowsCertVerifyCallback,
 +		    static_cast<void *>(const_cast<optional<string> *>(&mHost)));
 +	}
-+#elif defined(DC_UNITY_APPLE_EMBEDDED_ROOT_CA)
++#elif defined(DC_UNITY_APPLE_SECTRUST_ROOT_CA)
 +	else {
 +		// mHost was initialized from std::move(host) in TlsTransport's member initializer list
 +		// and remains immutable until after SSL_free(mSsl) / SSL_CTX_free(mCtx) in ~TlsTransport().
@@ -910,7 +1513,7 @@ index cc09817..9f89432 100644
 +		    mCtx, &appleCertVerifyCallback,
 +		    static_cast<void *>(const_cast<optional<string> *>(&mHost)));
 +	}
-+#elif defined(DC_UNITY_MACOS_ROOT_CA)
++#elif defined(DC_UNITY_MACOS_OPENSSL_ROOT_CA)
 +	else {
 +		loadMacOsRootCertificates(mCtx);
 +	}
@@ -926,8 +1529,55 @@ index cc09817..9f89432 100644
  	SSL_set_verify(mSsl, SSL_VERIFY_PEER, NULL);
  	SSL_set_verify_depth(mSsl, 4);
  #endif
+@@ -72,6 +1454,16 @@ VerifiedTlsTransport::~VerifiedTlsTransport() {
+ #endif
+ }
+ 
++#if USE_MBEDTLS
++void VerifiedTlsTransport::postHandshake() {
++#if defined(DC_UNITY_WIN32_ROOT_CA) || defined(DC_UNITY_APPLE_SECTRUST_ROOT_CA)
++	if (mUseOsVerify && !mOsVerifyPassed) {
++		throw std::runtime_error("OS TLS certificate verification did not execute");
++	}
++#endif
++}
++#endif
++
+ } // namespace rtc::impl
+ 
+ #endif
+diff --git a/src/impl/verifiedtlstransport.hpp b/src/impl/verifiedtlstransport.hpp
+index 0d38feb..43e51d4 100644
+--- a/src/impl/verifiedtlstransport.hpp
++++ b/src/impl/verifiedtlstransport.hpp
+@@ -13,6 +13,10 @@
+ 
+ #if RTC_ENABLE_WEBSOCKET
+ 
++#if USE_MBEDTLS && (defined(_WIN32) || defined(__APPLE__))
++#include <vector>
++#endif
++
+ namespace rtc::impl {
+ 
+ class VerifiedTlsTransport final : public TlsTransport {
+@@ -24,7 +28,14 @@ public:
+ 
+ private:
+ #if USE_MBEDTLS
++	void postHandshake() override;
+ 	mbedtls_x509_crt mCaCert;
++#if defined(_WIN32) || defined(__APPLE__)
++	bool mUseOsVerify = false;
++	bool mOsVerifyPassed = false;
++	std::vector<std::vector<unsigned char>> mPeerIntermediates;
++	static int OsCertVerifyCallback(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flags);
++#endif
+ #endif
+ };
+ 
 diff --git a/src/impl/websocket.cpp b/src/impl/websocket.cpp
-index c0cffa9..0e268fd 100644
+index c0cffa9..a0eb222 100644
 --- a/src/impl/websocket.cpp
 +++ b/src/impl/websocket.cpp
 @@ -385,9 +385,11 @@ shared_ptr<TlsTransport> WebSocket::initTlsTransport() {
@@ -937,7 +1587,7 @@ index c0cffa9..0e268fd 100644
 -#ifdef _WIN32
 -		if (std::exchange(verify, false)) {
 -			PLOG_WARNING << "TLS certificate verification with root CA is not supported on Windows";
-+#if defined(_WIN32) && (USE_GNUTLS || USE_MBEDTLS)
++#if defined(_WIN32) && USE_GNUTLS
 +		if (verify && !config.caCertificatePemFile.has_value()) {
 +			throw std::runtime_error(
 +			    "TLS certificate verification requires caCertificatePemFile on this Windows TLS backend "
