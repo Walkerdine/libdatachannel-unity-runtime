@@ -197,6 +197,13 @@ jobs:
           }
 
           $src = Join-Path $work "openssl-$($env:OPENSSL_VERSION)"
+          # Redact OpenSSL compiler_flags[] in crypto/buildinf.h so /d1trimfile paths never appear in libcrypto.
+          $mkBuildInf = Join-Path $src "util\mkbuildinf.pl"
+          $mkBuildInfOrig = Get-Content -Raw -Path $mkBuildInf
+          $mkBuildInfNew = $mkBuildInfOrig.Replace('$cflags = "compiler: $cflags";', '$cflags = "compiler: redacted";')
+          if ($mkBuildInfNew -eq $mkBuildInfOrig) { throw "Failed to redact compiler_flags in $mkBuildInf" }
+          Set-Content -Path $mkBuildInf -Value $mkBuildInfNew -NoNewline
+
           $srcForward = $src -replace '\\', '/'
           $vcvarsAll = Join-Path $env:VS_INSTALL_PATH "VC\Auxiliary\Build\vcvarsall.bat"
           $jomCmd = Get-Command jom -ErrorAction SilentlyContinue
@@ -451,6 +458,13 @@ jobs:
           }
 
           $src = Join-Path $work "openssl-$($env:OPENSSL_VERSION)"
+          # Redact OpenSSL compiler_flags[] in crypto/buildinf.h so /d1trimfile paths never appear in libcrypto.
+          $mkBuildInf = Join-Path $src "util\mkbuildinf.pl"
+          $mkBuildInfOrig = Get-Content -Raw -Path $mkBuildInf
+          $mkBuildInfNew = $mkBuildInfOrig.Replace('$cflags = "compiler: $cflags";', '$cflags = "compiler: redacted";')
+          if ($mkBuildInfNew -eq $mkBuildInfOrig) { throw "Failed to redact compiler_flags in $mkBuildInf" }
+          Set-Content -Path $mkBuildInf -Value $mkBuildInfNew -NoNewline
+
           $srcForward = $src -replace '\\', '/'
           $vcvarsAll = Join-Path $env:VS_INSTALL_PATH "VC\Auxiliary\Build\vcvarsall.bat"
           $jomCmd = Get-Command jom -ErrorAction SilentlyContinue
@@ -702,6 +716,9 @@ jobs:
           echo "${OPENSSL_SHA256}  openssl.tar.gz" | sha256sum -c -
           tar -xzf openssl.tar.gz
           cd "openssl-${OPENSSL_VERSION}"
+          # Redact OpenSSL compiler_flags[] in crypto/buildinf.h so -ffile-prefix-map=${WORK}=. never leaks into static archives.
+          perl -pi -e 's/\$cflags = "compiler: \$cflags";/\$cflags = "compiler: redacted";/' util/mkbuildinf.pl
+          grep -q 'compiler: redacted' util/mkbuildinf.pl
 
           if [ "${{ matrix.cross }}" = "true" ]; then
             export CROSS_COMPILE="aarch64-linux-gnu-"
@@ -867,6 +884,9 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" -o openssl.tar.gz
           echo "${OPENSSL_SHA256}  openssl.tar.gz" | shasum -a 256 -c -
           tar -xzf openssl.tar.gz
+          # Redact OpenSSL compiler_flags[] in crypto/buildinf.h so -ffile-prefix-map=${WORK}=. never leaks into static archives.
+          perl -pi -e 's/\$cflags = "compiler: \$cflags";/\$cflags = "compiler: redacted";/' "openssl-${OPENSSL_VERSION}/util/mkbuildinf.pl"
+          grep -q 'compiler: redacted' "openssl-${OPENSSL_VERSION}/util/mkbuildinf.pl"
 
           for ARCH_PAIR in "arm64:darwin64-arm64-cc" "x86_64:darwin64-x86_64-cc"; do
             ARCH="${ARCH_PAIR%%:*}"
@@ -1063,6 +1083,9 @@ jobs:
           echo "${OPENSSL_SHA256}  openssl.tar.gz" | shasum -a 256 -c -
           tar -xzf openssl.tar.gz
           cd "openssl-${OPENSSL_VERSION}"
+          # Redact OpenSSL compiler_flags[] in crypto/buildinf.h so -ffile-prefix-map=${WORK}=. never leaks into Apple static .a archives.
+          perl -pi -e 's/\$cflags = "compiler: \$cflags";/\$cflags = "compiler: redacted";/' util/mkbuildinf.pl
+          grep -q 'compiler: redacted' util/mkbuildinf.pl
 
           cp "$EXTRA_CONF" Configurations/20-apple-extra.conf
 
@@ -1290,6 +1313,9 @@ jobs:
           echo "${OPENSSL_SHA256}  openssl.tar.gz" | sha256sum -c -
           tar -xzf openssl.tar.gz
           cd "openssl-${OPENSSL_VERSION}"
+          # Redact OpenSSL compiler_flags[] in crypto/buildinf.h so -ffile-prefix-map=${WORK}=. never leaks into static archives.
+          perl -pi -e 's/\$cflags = "compiler: \$cflags";/\$cflags = "compiler: redacted";/' util/mkbuildinf.pl
+          grep -q 'compiler: redacted' util/mkbuildinf.pl
 
           export PATH="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin:${PATH}"
           # shellcheck disable=SC2086
