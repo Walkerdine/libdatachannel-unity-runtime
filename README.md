@@ -1,6 +1,6 @@
 # libdatachannel-unity-runtime
 
-Public MPL-2.0 source patches and GitHub Actions release pipeline building precompiled native `libdatachannel v0.25.0` binaries (using **Hybrid TLS**: static **OpenSSL 3.5.10** on the 6 Desktop/Server targets and static **Mbed TLS 3.6.8 LTS** under `Apache-2.0` on the 9 Mobile/XR/UWP targets, alongside static `libjuice v1.7.6`, `usrsctp`, `libsrtp2 v2.8.0`, and `plog v1.1.10`) with universal 15-target OS Root CA trust:
+Standalone public **MPL-2.0 §3.2 source mirror and CMake build repository** for patched `libdatachannel v0.25.0` and `libjuice v1.7.6` targeting Unity (using **Hybrid TLS**: static **OpenSSL 3.5.10** on the 6 Desktop/Server targets and static **Mbed TLS 3.6.8 LTS** under `Apache-2.0` on the 9 Mobile/XR/UWP targets, alongside static `usrsctp`, `libsrtp2 v2.8.0`, and `plog v1.1.10`) with universal 15-target OS Root CA trust:
 
 - **Windows Desktop & Editor:** `x86_64`, `x86`, `arm64` (`datachannel.dll` — static **OpenSSL 3.5.10**, LTO, MSVC `/MT`, Windows OS trust engine Root CAs via `CertGetCertificateChain` + `CertVerifyCertificateChainPolicy`)
 - **UWP / HoloLens 2:** `x86_64`, `arm64`, `x86` (`datachannel.dll` — static **Mbed TLS 3.6.8 LTS** + Win32/UWP `SRWLOCK` threading via `mbedtls-win32-threading.patch`, WACK-safe `/MD`, zero-config OS trust engine Root CAs via `WindowsApp.lib` `CertGetCertificateChain` + `CertVerifyCertificateChainPolicy` + custom `caCertificatePemFile` support)
@@ -20,11 +20,9 @@ Public MPL-2.0 source patches and GitHub Actions release pipeline building preco
 
 See [Third-Party Notices.txt](Third-Party%20Notices.txt) for pinned upstream commit SHAs, full attributions, and complete verbatim license texts.
 
-## Release Archives
+## Building From Source
 
-Each GitHub Release publishes per-platform `.zip` archives (plus a combined `datachannel-runtime-all.zip` and `checksums.sha256`). Every archive contains **only** compiled native shared/static libraries (`.dll`, `.so`, `.dylib`, `.a`) and plain-text license/notice files—never any executables.
+This repository provides the complete MPL-2.0 patch set (`patches/`), CMake build definitions (`CMakeLists.txt`, `cmake/`), and GitHub Actions build verification workflow (`.github/workflows/build-runtime.yml`) so anyone can audit or self-compile the native `libdatachannel` binaries for any supported target:
 
-## Building & Publishing a Release
-
-1. Push a tag matching `v*` (for example `v0.25.0-dcunity.14`), or manually trigger **Build & Release Native Runtime** from the Actions tab.
-2. When the workflow finishes, copy the SHA-256 hashes from the release's `checksums.sha256` file into `DatachannelRuntimeManifest.cs` in your Unity package and set `RequirePinnedSha256 = true`.
+1. Clone this repository and fetch upstream `libdatachannel v0.25.0` (with submodules) into `deps/libdatachannel`, or pass `-DDC_UNITY_FETCH_LIBDATACHANNEL=ON` to CMake.
+2. Configure and build with `-DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON` (applies all 6 patches in `patches/`), or manually trigger **Build Native Runtime** (`workflow_dispatch`) from the GitHub Actions tab to compile all targets in CI.

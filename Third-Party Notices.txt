@@ -3,8 +3,8 @@ Third-Party Notices (libdatachannel-unity-runtime)
 
 This document reproduces the copyright notices, source-availability notices,
 and complete verbatim license texts for all open-source components incorporated
-into the precompiled native `libdatachannel` runtime binaries published by
-`libdatachannel-unity-runtime` (release series `v0.25.0-dcunity.14`).
+into the native `libdatachannel` runtime binaries built from
+`libdatachannel-unity-runtime` (`libdatachannel v0.25.0` + `libjuice v1.7.6`).
 
 Public Source & Build Repository (MPL-2.0 Section 3.2 Source Availability):
   https://github.com/Walkerdine/libdatachannel-unity-runtime
@@ -65,8 +65,8 @@ SUMMARY OF COMPONENTS
 Note: Upstream `libdatachannel` also tracks `deps/json` (`nlohmann/json`, commit
 `55f93686c01528224f448c19128836e7df245f72`) for examples/tests only; this build
 configures `-DNO_EXAMPLES=ON -DNO_TESTS=ON`, so `nlohmann/json` is never compiled
-or linked into any binary. Release archives also include this file and the
-repository `LICENSE` (MPL-2.0).
+or linked into any binary. This repository also includes `LICENSE` (MPL-2.0)
+alongside the CMake build scripts and patches.
 
 ==============================================================================
 COMPLETE VERBATIM LICENSE TEXTS
