@@ -1,0 +1,26 @@
+diff --git a/src/impl/track.cpp b/src/impl/track.cpp
+index b30494c..544d855 100644
+--- a/src/impl/track.cpp
++++ b/src/impl/track.cpp
+@@ -92,7 +92,7 @@ optional<message_variant> Track::receive() {
+ 
+ optional<message_variant> Track::peek() {
+ 	if (auto next = mRecvQueue.peek()) {
+-		return trackMessageToVariant(*next);
++		return to_variant(**next);
+ 	}
+ 	return nullopt;
+ }
+diff --git a/src/impl/websocket.cpp b/src/impl/websocket.cpp
+index a0eb222..8b9eeb2 100644
+--- a/src/impl/websocket.cpp
++++ b/src/impl/websocket.cpp
+@@ -171,7 +171,7 @@ optional<message_variant> WebSocket::receive() {
+ 
+ optional<message_variant> WebSocket::peek() {
+ 	auto next = mRecvQueue.peek();
+-	return next ? std::make_optional(to_variant(std::move(**next))) : nullopt;
++	return next ? std::make_optional(to_variant(**next)) : nullopt;
+ }
+ 
+ size_t WebSocket::availableAmount() const { return mRecvQueue.amount(); }

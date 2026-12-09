@@ -247,7 +247,7 @@ set(USE_NICE OFF CACHE BOOL "" FORCE)
 set(PREFER_SYSTEM_LIB OFF CACHE BOOL "" FORCE)
 set(CAPI_STDCALL OFF CACHE BOOL "" FORCE)
 
-option(DC_UNITY_PATCH_LOCAL_SUBMODULE "Allow CMake to patch local deps/libdatachannel and deps/libjuice in-place (required patches: system-root-ca.patch, mbedtls-win32-threading.patch, peer-stats-c-api.patch, ice-restart.patch, rtp-packetizer-fixes.patch, libjuice-mux-restart.patch)" OFF)
+option(DC_UNITY_PATCH_LOCAL_SUBMODULE "Allow CMake to patch local deps/libdatachannel and deps/libjuice in-place (required patches: system-root-ca.patch, mbedtls-win32-threading.patch, peer-stats-c-api.patch, ice-restart.patch, rtp-packetizer-fixes.patch, channel-peek-fix.patch, libjuice-mux-restart.patch)" OFF)
 
 set(_dc_required_patches "")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/system-root-ca.patch")
@@ -264,6 +264,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/ice-restart.patch")
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/rtp-packetizer-fixes.patch")
     list(APPEND _dc_required_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/rtp-packetizer-fixes.patch")
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/channel-peek-fix.patch")
+    list(APPEND _dc_required_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/channel-peek-fix.patch")
 endif()
 string(JOIN "|" _dc_required_patches_joined ${_dc_required_patches})
 
@@ -291,7 +294,7 @@ if(NOT DC_UNITY_FETCH_LIBDATACHANNEL AND EXISTS "${DC_UNITY_LIBDATACHANNEL_DIR}/
         )
         if(NOT dc_patch_res EQUAL 0)
             message(FATAL_ERROR
-                "dc-unity: required patches (system-root-ca.patch, mbedtls-win32-threading.patch, peer-stats-c-api.patch, ice-restart.patch, rtp-packetizer-fixes.patch) are not applied to ${DC_UNITY_LIBDATACHANNEL_DIR}. "
+                "dc-unity: required patches (system-root-ca.patch, mbedtls-win32-threading.patch, peer-stats-c-api.patch, ice-restart.patch, rtp-packetizer-fixes.patch, channel-peek-fix.patch) are not applied to ${DC_UNITY_LIBDATACHANNEL_DIR}. "
                 "Apply them manually, pass -DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON, or pass -DDC_UNITY_FETCH_LIBDATACHANNEL=ON.")
         endif()
     endif()

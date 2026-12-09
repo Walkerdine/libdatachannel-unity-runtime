@@ -21,8 +21,9 @@ SUMMARY OF COMPONENTS
    Modifications: Modifications to MPL-2.0 source files
    (`patches/system-root-ca.patch`, `patches/mbedtls-win32-threading.patch`,
    `patches/peer-stats-c-api.patch`, `patches/ice-restart.patch`,
-   `patches/rtp-packetizer-fixes.patch`, plus `patches/libjuice-mux-restart.patch`
-   for `libjuice`) are distributed in full source form under MPL-2.0 in this
+   `patches/rtp-packetizer-fixes.patch`, `patches/channel-peek-fix.patch`, plus
+   `patches/libjuice-mux-restart.patch` for `libjuice`) are distributed in full source
+   form under MPL-2.0 in this
    repository in accordance with Section 3.2 of the MPL-2.0.
 
 2. libjuice (v1.7.6 — commit 9924b454794e00237192c799b7d07d9c7b00af2e)
@@ -393,7 +394,8 @@ COMPONENTS: libdatachannel & libjuice (Mozilla Public License Version 2.0)
 Source Code Availability Notice (MPL-2.0 Section 3.2):
 Complete source code, build scripts, and all modifications (including
 `system-root-ca.patch`, `mbedtls-win32-threading.patch`, `peer-stats-c-api.patch`,
-`ice-restart.patch`, `rtp-packetizer-fixes.patch`, and `libjuice-mux-restart.patch`)
+`ice-restart.patch`, `rtp-packetizer-fixes.patch`, `channel-peek-fix.patch`, and
+`libjuice-mux-restart.patch`)
 for the precompiled libdatachannel native runtime binaries are publicly available
 under MPL-2.0 at:
   https://github.com/Walkerdine/libdatachannel-unity-runtime

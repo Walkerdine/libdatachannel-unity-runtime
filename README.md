@@ -12,7 +12,7 @@ Standalone public **MPL-2.0 §3.2 source mirror and CMake build repository** for
 ## Licensing & MPL-2.0 Compliance
 
 - Upstream `libdatachannel v0.25.0` and `libjuice v1.7.6` are licensed under the **Mozilla Public License 2.0 (MPL-2.0)**.
-- All 6 modifications in `patches/system-root-ca.patch`, `patches/mbedtls-win32-threading.patch`, `patches/peer-stats-c-api.patch`, `patches/ice-restart.patch`, `patches/rtp-packetizer-fixes.patch`, and `patches/libjuice-mux-restart.patch` are licensed under the **MPL-2.0** and published openly here in compliance with Section 3.2 of the MPL-2.0.
+- All 7 modifications in `patches/system-root-ca.patch`, `patches/mbedtls-win32-threading.patch`, `patches/peer-stats-c-api.patch`, `patches/ice-restart.patch`, `patches/rtp-packetizer-fixes.patch`, `patches/channel-peek-fix.patch`, and `patches/libjuice-mux-restart.patch` are licensed under the **MPL-2.0** and published openly here in compliance with Section 3.2 of the MPL-2.0.
 - `plog v1.1.10` is licensed under the **MIT License**.
 - `usrsctp` and `libsrtp2 v2.8.0` are licensed under the **BSD 3-Clause License**.
 - **OpenSSL 3 (`v3.5.10`)** (6 Desktop/Server targets) is licensed under the **Apache License 2.0**.
@@ -25,4 +25,4 @@ See [Third-Party Notices.txt](Third-Party%20Notices.txt) for pinned upstream com
 This repository provides the complete MPL-2.0 patch set (`patches/`), CMake build definitions (`CMakeLists.txt`, `cmake/`), and GitHub Actions build verification workflow (`.github/workflows/build-runtime.yml`) so anyone can audit or self-compile the native `libdatachannel` binaries for any supported target:
 
 1. Clone this repository and fetch upstream `libdatachannel v0.25.0` (with submodules) into `deps/libdatachannel`, or pass `-DDC_UNITY_FETCH_LIBDATACHANNEL=ON` to CMake.
-2. Configure and build with `-DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON` (applies all 6 patches in `patches/`), or manually trigger **Build Native Runtime** (`workflow_dispatch`) from the GitHub Actions tab to compile all targets in CI.
+2. Configure and build with `-DDC_UNITY_PATCH_LOCAL_SUBMODULE=ON` (applies all 7 patches in `patches/`), or manually trigger **Build Native Runtime** (`workflow_dispatch`) from the GitHub Actions tab to compile all targets in CI.
