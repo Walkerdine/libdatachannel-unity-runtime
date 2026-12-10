@@ -16,10 +16,10 @@ index c2b2b79..547a3de 100644
  	const Packetization mPacketization;
  	const size_t mMaxFragmentSize;
 diff --git a/include/rtc/rtc.h b/include/rtc/rtc.h
-index d3f3e4d..a0c48ff 100644
+index bf7d09d..80786ee 100644
 --- a/include/rtc/rtc.h
 +++ b/include/rtc/rtc.h
-@@ -458,6 +458,9 @@ RTC_C_EXPORT int rtcChainRtcpReceivingSession(int tr);
+@@ -466,6 +466,9 @@ RTC_C_EXPORT int rtcChainRtcpReceivingSession(int tr);
  // Chain RtcpSrReporter on track
  RTC_C_EXPORT int rtcChainRtcpSrReporter(int tr);
  
@@ -29,7 +29,7 @@ index d3f3e4d..a0c48ff 100644
  // Chain RtcpNackResponder on track
  RTC_C_EXPORT int rtcChainRtcpNackResponder(int tr, unsigned int maxStoredPacketsCount);
  
-@@ -482,6 +485,11 @@ RTC_C_EXPORT int rtcGetCurrentTrackTimestamp(int id, uint32_t *timestamp);
+@@ -490,12 +493,28 @@ RTC_C_EXPORT int rtcGetCurrentTrackTimestamp(int id, uint32_t *timestamp);
  // Set RTP timestamp for track identified by given id
  RTC_C_EXPORT int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp);
  
@@ -41,6 +41,23 @@ index d3f3e4d..a0c48ff 100644
  // Get timestamp of last RTCP SR, result is written to timestamp
  RTC_C_EXPORT int rtcGetLastTrackSenderReportTimestamp(int id, uint32_t *timestamp);
  
+ // Get sync timestamps from receiving RTCP session
+ RTC_C_EXPORT int rtcGetTrackRtcpSyncTimestamps(int tr, uint64_t *rtpTimestamp, uint64_t *ntpTimestamp);
+ 
++typedef struct {
++	uint32_t fractionLost;   /* 0..255 (lossPercent = (fractionLost * 100 + 127) / 255) */
++	int32_t  cumulativeLost; /* signed 24-bit cumulative lost packets */
++	uint32_t jitter;         /* interarrival jitter in RTP timestamp units */
++	uint32_t rttMs;          /* RFC 3550 LSR/DLSR round-trip time in ms (0 if unknown) */
++	uint64_t reportCount;    /* monotonic count of matched RR/SR report blocks received */
++} rtcRtcpReportStats;
++
++// Poll latest incoming RTCP RR/SR report block statistics matched to outbound track SSRC
++RTC_C_EXPORT int rtcGetTrackRtcpReportStats(int tr, rtcRtcpReportStats *outStats);
++
+ // Get all available payload types for given codec and stores them in buffer, does nothing if
+ // buffer is NULL
+ RTC_C_EXPORT int rtcGetTrackPayloadTypesForCodec(int tr, const char *ccodec, int *buffer, int size);
 diff --git a/include/rtc/rtcpnackresponder.hpp b/include/rtc/rtcpnackresponder.hpp
 index 045d956..30ebe8f 100644
 --- a/include/rtc/rtcpnackresponder.hpp
@@ -62,11 +79,49 @@ index 045d956..30ebe8f 100644
  
  	// Packet storage
  	class RTC_CPP_EXPORT Storage {
+diff --git a/include/rtc/rtcpreceivingsession.hpp b/include/rtc/rtcpreceivingsession.hpp
+index e1e25f2..38f38f9 100644
+--- a/include/rtc/rtcpreceivingsession.hpp
++++ b/include/rtc/rtcpreceivingsession.hpp
+@@ -19,6 +19,7 @@
+ #include "rtp.hpp"
+ 
+ #include <atomic>
++#include <chrono>
+ #include <mutex>
+ #include <unordered_map>
+ #include <vector>
+@@ -70,8 +71,13 @@ protected:
+     uint32_t mReceivedPrior = 0;	// packet received at last interval
+ 	uint32_t mTransit = 0;			// relative trans time for prev pkt
+ 	uint32_t mJitter = 0;	
++	uint32_t mJitterFixed = 0;		// RFC 3550 §A.8 fixed-point 16 * J
++	bool mHasSeqInit = false;
++	bool mHasTransit = false;
+ 	
+ 	SyncTimestamps mSyncTimestamps{0,0};
++	std::chrono::steady_clock::time_point mLastSrArrivalTime{};
++	bool mHasReceivedSr = false;
+ 
+ 	std::atomic<unsigned int> mRequestedBitrate = 0;
+ 	std::mutex mSyncMutex;
+@@ -79,8 +85,10 @@ protected:
+ 
+ 	message_ptr unwrapRtx(const message_ptr &rtxPacket);
+ 
+-	// RTX state populated by media() from SDP inspection
++	// RTX & payload clock-rate state populated by media() from SDP inspection
+ 	std::unordered_map<uint8_t, uint8_t> mRtxToPrimaryPtMap; // RTX PT -> primary PT
++	std::unordered_map<uint8_t, uint32_t> mPtClockRateMap;   // PT -> RTP clock rate (Hz)
++	uint32_t mDefaultClockRate = 48000;
+ 	SSRC mRtxPrimarySsrc = 0;
+ 	bool mRtxEnabled = false;
+ 
 diff --git a/include/rtc/rtcpsrreporter.hpp b/include/rtc/rtcpsrreporter.hpp
-index 70f05c2..43e9161 100644
+index 70f05c2..a38db5c 100644
 --- a/include/rtc/rtcpsrreporter.hpp
 +++ b/include/rtc/rtcpsrreporter.hpp
-@@ -15,7 +15,9 @@
+@@ -15,18 +15,30 @@
  #include "rtp.hpp"
  #include "rtppacketizationconfig.hpp"
  
@@ -76,7 +131,28 @@ index 70f05c2..43e9161 100644
  
  namespace rtc {
  
-@@ -34,12 +36,14 @@ public:
+ class RTC_CPP_EXPORT RtcpSrReporter final : public MediaHandler {
+ public:
++	struct RtcpReportStats {
++		uint32_t fractionLost = 0;
++		int32_t cumulativeLost = 0;
++		uint32_t jitter = 0;
++		uint32_t rttMs = 0;
++		uint64_t reportCount = 0;
++	};
++
+ 	RtcpSrReporter(shared_ptr<RtpPacketizationConfig> rtpConfig);
+ 	~RtcpSrReporter();
+ 
+ 	uint32_t lastReportedTimestamp() const;
++	RtcpReportStats lastReportStats() const;
+ 	[[deprecated]] void setNeedsToReport();
+ 
++	void incoming(message_vector &messages, const message_callback &send) override;
+ 	void outgoing(message_vector &messages, const message_callback &send) override;
+ 
+ 	// TODO: remove this
+@@ -34,12 +46,23 @@ public:
  
  private:
  	void addToReport(RtpHeader *header, size_t size);
@@ -91,6 +167,15 @@ index 70f05c2..43e9161 100644
 +	std::atomic<uint32_t> mLastReportedTimestamp{0};
 +	std::chrono::steady_clock::time_point mLastReportTime{};
 +	bool mHasReported = false;
++
++	// Lock-free 32-bit seqlock for tear-free RR/SR report block snapshots (safe on 32-bit targets)
++	std::atomic<uint32_t> mReportSeq{0};
++	std::atomic<uint32_t> mFractionLost{0};
++	std::atomic<int32_t> mCumulativeLost{0};
++	std::atomic<uint32_t> mJitter{0};
++	std::atomic<uint32_t> mRttMs{0};
++	std::atomic<uint32_t> mReportCountLo{0};
++	std::atomic<uint32_t> mReportCountHi{0};
  };
  
  } // namespace rtc
@@ -620,7 +705,7 @@ index afaf7de..97f706e 100644
  
  } // namespace rtc
 diff --git a/src/capi.cpp b/src/capi.cpp
-index f3385b4..82a1971 100644
+index 5d727a1..4ae9d34 100644
 --- a/src/capi.cpp
 +++ b/src/capi.cpp
 @@ -250,7 +250,7 @@ shared_ptr<RtcpSrReporter> getRtcpSrReporter(int id) {
@@ -670,7 +755,7 @@ index f3385b4..82a1971 100644
  	config->colorSpaceId = init->colorSpaceId;
  	config->colorChromaSitingHorz = init->colorChromaSitingHorz;
  	config->colorChromaSitingVert = init->colorChromaSitingVert;
-@@ -1316,7 +1318,7 @@ int rtcSetH264Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1329,7 +1331,7 @@ int rtcSetH264Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -679,7 +764,7 @@ index f3385b4..82a1971 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto nalSeparator = init ? init->nalSeparator : RTC_NAL_SEPARATOR_LENGTH;
-@@ -1333,7 +1335,7 @@ int rtcSetH265Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1346,7 +1348,7 @@ int rtcSetH265Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -688,7 +773,7 @@ index f3385b4..82a1971 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto nalSeparator = init ? init->nalSeparator : RTC_NAL_SEPARATOR_LENGTH;
-@@ -1350,7 +1352,7 @@ int rtcSetAV1Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1363,7 +1365,7 @@ int rtcSetAV1Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -697,7 +782,7 @@ index f3385b4..82a1971 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto maxFragmentSize =
-@@ -1369,7 +1371,7 @@ int rtcSetVP8Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1382,7 +1384,7 @@ int rtcSetVP8Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -706,7 +791,7 @@ index f3385b4..82a1971 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto maxFragmentSize =
-@@ -1384,7 +1386,7 @@ int rtcSetVP9Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1397,7 +1399,7 @@ int rtcSetVP9Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -715,7 +800,7 @@ index f3385b4..82a1971 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto maxFragmentSize =
-@@ -1399,7 +1401,7 @@ int rtcSetOpusPacketizer(int tr, const rtcPacketizerInit *init) {
+@@ -1412,7 +1414,7 @@ int rtcSetOpusPacketizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -724,7 +809,7 @@ index f3385b4..82a1971 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<OpusRtpPacketizer>(rtpConfig);
-@@ -1412,7 +1414,7 @@ int rtcSetAACPacketizer(int tr, const rtcPacketizerInit *init) {
+@@ -1425,7 +1427,7 @@ int rtcSetAACPacketizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -733,7 +818,7 @@ index f3385b4..82a1971 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<AACRtpPacketizer>(rtpConfig);
-@@ -1425,7 +1427,7 @@ int rtcSetPCMUPacketizer(int tr, const rtcPacketizerInit *init) {
+@@ -1438,7 +1440,7 @@ int rtcSetPCMUPacketizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -742,7 +827,7 @@ index f3385b4..82a1971 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<PCMURtpPacketizer>(rtpConfig);
-@@ -1438,7 +1440,7 @@ int rtcSetPCMAPacketizer(int tr, const rtcPacketizerInit *init) {
+@@ -1451,7 +1453,7 @@ int rtcSetPCMAPacketizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -751,7 +836,7 @@ index f3385b4..82a1971 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<PCMARtpPacketizer>(rtpConfig);
-@@ -1451,7 +1453,7 @@ int rtcSetG722Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1464,7 +1466,7 @@ int rtcSetG722Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -760,7 +845,7 @@ index f3385b4..82a1971 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<G722RtpPacketizer>(rtpConfig);
-@@ -1574,6 +1576,26 @@ int rtcChainRtcpSrReporter(int tr) {
+@@ -1587,6 +1589,26 @@ int rtcChainRtcpSrReporter(int tr) {
  	});
  }
  
@@ -787,7 +872,7 @@ index f3385b4..82a1971 100644
  int rtcChainRtcpNackResponder(int tr, unsigned int maxStoredPacketsCount) {
  	return wrap([&] {
  		auto track = getTrack(tr);
-@@ -1654,6 +1676,20 @@ int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp) {
+@@ -1667,6 +1689,20 @@ int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp) {
  	});
  }
  
@@ -808,6 +893,40 @@ index f3385b4..82a1971 100644
  int rtcGetLastTrackSenderReportTimestamp(int id, uint32_t *timestamp) {
  	return wrap([&] {
  		auto sender = getRtcpSrReporter(id);
+@@ -1689,6 +1725,33 @@ int rtcGetTrackRtcpSyncTimestamps(int tr, uint64_t *rtpTimestamp, uint64_t *ntpT
+ 	});
+ }
+ 
++int rtcGetTrackRtcpReportStats(int tr, rtcRtcpReportStats *outStats) {
++	return wrap([&] {
++		if (!outStats)
++			throw std::invalid_argument("Unexpected null pointer for RTCP report stats");
++
++		// Validate track ID first (throws invalid_argument -> RTC_ERR_INVALID for bad handle)
++		(void)getTrack(tr);
++
++		shared_ptr<RtcpSrReporter> sender;
++		{
++			std::lock_guard lock(mutex);
++			if (auto it = rtcpSrReporterMap.find(tr); it != rtcpSrReporterMap.end())
++				sender = it->second;
++		}
++		if (!sender)
++			return RTC_ERR_NOT_AVAIL;
++
++		auto stats = sender->lastReportStats();
++		outStats->fractionLost = stats.fractionLost;
++		outStats->cumulativeLost = stats.cumulativeLost;
++		outStats->jitter = stats.jitter;
++		outStats->rttMs = stats.rttMs;
++		outStats->reportCount = stats.reportCount;
++		return RTC_ERR_SUCCESS;
++	});
++}
++
+ int rtcGetTrackPayloadTypesForCodec(int tr, const char *ccodec, int *buffer, int size) {
+ 	return wrap([&] {
+ 		auto track = getTrack(tr);
 diff --git a/src/h264rtppacketizer.cpp b/src/h264rtppacketizer.cpp
 index 07bc131..b29b690 100644
 --- a/src/h264rtppacketizer.cpp
@@ -840,6 +959,58 @@ index 4061551..a7c4a0d 100644
  }
  
  std::vector<H265NalUnit> H265RtpPacketizer::splitFrame(const binary &frame) {
+diff --git a/src/impl/track.cpp b/src/impl/track.cpp
+index b30494c..66958da 100644
+--- a/src/impl/track.cpp
++++ b/src/impl/track.cpp
+@@ -11,6 +11,9 @@
+ #include "logcounter.hpp"
+ #include "peerconnection.hpp"
+ #include "rtp.hpp"
++#if RTC_ENABLE_MEDIA
++#include "rtcpreceivingsession.hpp"
++#endif
+ 
+ namespace rtc::impl {
+ 
+@@ -142,7 +145,8 @@ void Track::incoming(message_ptr message) {
+ 	}
+ 
+ 	message_vector messages{std::move(message)};
+-	if (auto handler = getMediaHandler()) {
++	auto handler = getMediaHandler();
++	if (handler) {
+ 		try {
+ 			handler->incomingChain(messages, [weak_this = weak_from_this()](message_ptr m) {
+ 				if (auto locked = weak_this.lock()) {
+@@ -155,7 +159,27 @@ void Track::incoming(message_ptr message) {
+ 		}
+ 	}
+ 
++	bool checkedRtcpSession = false;
++	bool hasRtcpReceivingSession = false;
+ 	for (auto &m : messages) {
++		if (m->type == Message::Control && handler) {
++			if (dir == Description::Direction::SendOnly)
++				continue;
++#if RTC_ENABLE_MEDIA
++			if (!checkedRtcpSession) {
++				checkedRtcpSession = true;
++				for (auto h = handler; h; h = h->next()) {
++					if (dynamic_cast<const RtcpReceivingSession *>(h.get())) {
++						hasRtcpReceivingSession = true;
++						break;
++					}
++				}
++			}
++			if (hasRtcpReceivingSession)
++				continue;
++#endif
++		}
++
+ 		// Tail drop if queue is full
+ 		if (mRecvQueue.full()) {
+ 			COUNTER_QUEUE_FULL++;
 diff --git a/src/plihandler.cpp b/src/plihandler.cpp
 index 986d809..cd25ee8 100644
 --- a/src/plihandler.cpp
@@ -944,10 +1115,125 @@ index da33cb4..86ff968 100644
  
  message_ptr RtcpNackResponder::wrapInRtx(const message_ptr &original) {
 diff --git a/src/rtcpreceivingsession.cpp b/src/rtcpreceivingsession.cpp
-index 889d34d..fd00d8e 100644
+index 889d34d..ded81b0 100644
 --- a/src/rtcpreceivingsession.cpp
 +++ b/src/rtcpreceivingsession.cpp
-@@ -192,40 +192,48 @@ void RtcpReceivingSession::incoming(message_vector &messages, const message_call
+@@ -14,6 +14,7 @@
+ 
+ #include "impl/logcounter.hpp"
+ 
++#include <chrono>
+ #include <cmath>
+ #include <mutex>
+ #include <utility>
+@@ -69,18 +70,30 @@ void RtcpReceivingSession::media(const Description::Media &desc) {
+ 		newRtxEnabled = !newRtxToPrimaryPtMap.empty();
+ 	}
+ 
+-	std::lock_guard lock(mMutex);
+-	mRtxEnabled = newRtxEnabled;
+-	mRtxToPrimaryPtMap = std::move(newRtxToPrimaryPtMap);
+-	mRtxPrimarySsrc = newRtxPrimarySsrc;
+-
+-	// Check if RFC 5104 FIR support should be enabled
++	std::unordered_map<uint8_t, uint32_t> newPtClockRateMap;
++	const uint32_t newDefaultClockRate = (desc.type() == "video") ? 90000u : 48000u;
++	bool newSupportsRfc5104Fir = false;
+ 	for (const auto payloadType : desc.payloadTypes()) {
+ 		const Description::Media::RtpMap* rtpMap = desc.rtpMap(payloadType);
++		if (!rtpMap)
++			continue;
++		if (rtpMap->clockRate > 0) {
++			newPtClockRateMap[static_cast<uint8_t>(payloadType)] =
++			    static_cast<uint32_t>(rtpMap->clockRate);
++		}
+ 		if (rtpMap->hasFeedback("ccm fir")) {
+-			mSupportsRfc5104Fir = true;
++			newSupportsRfc5104Fir = true;
+ 		}
+ 	}
++
++	std::lock_guard lock(mMutex);
++	mRtxEnabled = newRtxEnabled;
++	mRtxToPrimaryPtMap = std::move(newRtxToPrimaryPtMap);
++	mRtxPrimarySsrc = newRtxPrimarySsrc;
++	mPtClockRateMap = std::move(newPtClockRateMap);
++	mDefaultClockRate = newDefaultClockRate;
++	if (newSupportsRfc5104Fir)
++		mSupportsRfc5104Fir = true;
+ }
+ 
+ message_ptr RtcpReceivingSession::unwrapRtx(const message_ptr &rtxPacket) {
+@@ -121,10 +134,14 @@ void RtcpReceivingSession::incoming(message_vector &messages, const message_call
+ 	// Unwrap RTX packets before processing
+ 	bool rtxEnabled;
+ 	std::unordered_map<uint8_t, uint8_t> rtxToPrimaryPtMap;
++	std::unordered_map<uint8_t, uint32_t> ptClockRateMap;
++	uint32_t defaultClockRate = 48000;
+ 	{
+ 		std::lock_guard lock(mMutex);
+ 		rtxEnabled = mRtxEnabled;
+ 		rtxToPrimaryPtMap = mRtxToPrimaryPtMap;
++		ptClockRateMap = mPtClockRateMap;
++		defaultClockRate = mDefaultClockRate;
+ 	}
+ 
+ 	if (rtxEnabled) {
+@@ -178,9 +195,51 @@ void RtcpReceivingSession::incoming(message_vector &messages, const message_call
+ 				continue;
+ 			}
+ 
+-			mSsrc = rtp->ssrc();
++			const SSRC pktSsrc = rtp->ssrc();
++			const uint16_t seq = rtp->seqNumber();
++			if (!mHasSeqInit || pktSsrc != mSsrc) {
++				if (mSsrc != 0 && pktSsrc != mSsrc) {
++					std::lock_guard lock(mSyncMutex);
++					mSyncTimestamps = {0, 0};
++					mHasReceivedSr = false;
++				}
++				mSsrc = pktSsrc;
++				initSeq(seq);
++				mReceived = 1;
++				mHasSeqInit = true;
++			} else {
++				updateSeq(seq);
++			}
+ 
+-			updateSeq(rtp->seqNumber());
++			// RFC 3550 §A.8 interarrival jitter estimation in RTP timestamp units
++			uint32_t clockRate = defaultClockRate;
++			if (auto it = ptClockRateMap.find(rtp->payloadType());
++			    it != ptClockRateMap.end() && it->second > 0) {
++				clockRate = it->second;
++			}
++			const auto nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
++			                       std::chrono::steady_clock::now().time_since_epoch())
++			                       .count();
++			const uint64_t nowNsU = nowNs > 0 ? static_cast<uint64_t>(nowNs) : 0ull;
++			const uint64_t secs = nowNsU / 1000000000ull;
++			const uint64_t remNs = nowNsU % 1000000000ull;
++			const uint32_t arrivalRtp = static_cast<uint32_t>(
++			    secs * clockRate + (remNs * clockRate) / 1000000000ull);
++			const uint32_t transit = arrivalRtp - rtp->timestamp();
++			if (mHasTransit) {
++				const int32_t d = static_cast<int32_t>(transit - mTransit);
++				const uint32_t absD =
++				    (d < 0) ? (0u - static_cast<uint32_t>(d)) : static_cast<uint32_t>(d);
++				const uint64_t nextJitterFixed =
++				    static_cast<uint64_t>(mJitterFixed) + static_cast<uint64_t>(absD) -
++				    static_cast<uint64_t>((mJitterFixed + 8u) >> 4u);
++				mJitterFixed = nextJitterFixed > 0xFFFFFFFFull
++				                   ? 0xFFFFFFFFu
++				                   : static_cast<uint32_t>(nextJitterFixed);
++				mJitter = mJitterFixed >> 4u;
++			}
++			mTransit = transit;
++			mHasTransit = true;
+ 
+ 			result.push_back(std::move(message));
+ 			break;
+@@ -192,41 +251,60 @@ void RtcpReceivingSession::incoming(message_vector &messages, const message_call
  				PLOG_VERBOSE << "RTCP packet is too small, size=" << message->size();
  				continue;
  			}
@@ -962,12 +1248,11 @@ index 889d34d..fd00d8e 100644
 +			size_t offset = 0;
 +			while (offset + sizeof(RtcpHeader) <= message->size()) {
 +				auto header = reinterpret_cast<const RtcpHeader *>(message->data() + offset);
-+				size_t length = header->lengthInBytes();
-+				if (length < sizeof(RtcpHeader) || offset + length > message->size()) {
++				if (header->version() != 2) {
  					COUNTER_BAD_RTCP_HEADER++;
 -					PLOG_VERBOSE << "RTCP RR is too small, size=" << message->size();
 -					continue;
-+					PLOG_VERBOSE << "RTCP length exceeds packet size, size=" << message->size();
++					PLOG_VERBOSE << "RTCP packet is not version 2";
 +					break;
  				}
 -				auto rr = reinterpret_cast<const RtcpRr *>(message->data());
@@ -975,10 +1260,14 @@ index 889d34d..fd00d8e 100644
 -				rr->log();
 -			} else if (header->payloadType() == 200) { // SR
 -				if (message->size() < RtcpSr::Size(0)) {
--					COUNTER_BAD_RTCP_HEADER++;
++				size_t length = header->lengthInBytes();
++				if (length < sizeof(RtcpHeader) || offset + length > message->size()) {
+ 					COUNTER_BAD_RTCP_HEADER++;
 -					PLOG_VERBOSE << "RTCP SR is too small, size=" << message->size();
 -					continue;
--				}
++					PLOG_VERBOSE << "RTCP length exceeds packet size, size=" << message->size();
++					break;
+ 				}
 -				auto sr = reinterpret_cast<const RtcpSr *>(message->data());
 -				mSsrc = sr->senderSSRC();
 -				{
@@ -1008,6 +1297,8 @@ index 889d34d..fd00d8e 100644
 +							std::lock_guard lock(mSyncMutex);
 +							mSyncTimestamps.rtpTimestamp = sr->rtpTimestamp();
 +							mSyncTimestamps.ntpTimestamp = sr->ntpTimestamp();
++							mLastSrArrivalTime = std::chrono::steady_clock::now();
++							mHasReceivedSr = true;
 +						}
 +						sr->log();
 +
@@ -1025,10 +1316,117 @@ index 889d34d..fd00d8e 100644
 -					pushREMB(send, bitrate);
 +				offset += length;
  			}
++			// Preserve RTCP control messages for upstream handlers in incomingChain
++			// (e.g. RtcpSrReporter, RtcpNackResponder, PliHandler, RembHandler on SendRecv tracks);
++			// impl::Track::incoming filters them before mRecvQueue when RtcpReceivingSession is present.
++			result.push_back(std::move(message));
  			break;
  		}
+ 
+@@ -258,33 +336,65 @@ void RtcpReceivingSession::pushRR(const message_callback &send, unsigned int las
+ 	auto rr = reinterpret_cast<RtcpRr *>(message->data());
+ 	rr->preparePacket(mSsrc, 1);
+ 
+-	// calculate packets lost, packet expected, fraction
+-	auto extended_max = mCycles + mMaxSeq;
+-    auto expected = extended_max - mBaseSeq + 1;
+-	auto lost = 0;
+-	if (mReceived > 0) {
+-		lost = expected - mReceived;
++	// RFC 3550 §A.3 expected, cumulative lost (signed 24-bit), and interval fraction lost
++	const uint32_t extended_max = mCycles + mMaxSeq;
++	const uint32_t expected = mHasSeqInit ? (extended_max - mBaseSeq + 1) : 0;
++	int32_t lost = 0;
++	if (mHasSeqInit && mReceived > 0) {
++		int64_t diff = static_cast<int64_t>(expected) - static_cast<int64_t>(mReceived);
++		if (diff > 8388607)
++			diff = 8388607;
++		else if (diff < -8388608)
++			diff = -8388608;
++		lost = static_cast<int32_t>(diff);
+ 	}
+ 
+-	auto expected_interval = expected - mExpectedPrior;
+-    mExpectedPrior = expected;
+-    auto received_interval = mReceived - mReceivedPrior;
+-    mReceivedPrior = mReceived;
+-    auto lost_interval = expected_interval - received_interval;
+-
+-	uint8_t fraction;
+-
+-	if (expected_interval == 0 || lost_interval <= 0) {
+-		fraction = 0;
++	const uint32_t expected_interval = expected - mExpectedPrior;
++	mExpectedPrior = expected;
++	const uint32_t received_interval = mReceived - mReceivedPrior;
++	mReceivedPrior = mReceived;
++	const int64_t lost_interval =
++	    static_cast<int64_t>(expected_interval) - static_cast<int64_t>(received_interval);
++
++	uint8_t fraction = 0;
++	if (expected_interval > 0 && lost_interval > 0) {
++		const uint64_t frac = (static_cast<uint64_t>(lost_interval) << 8u) / expected_interval;
++		fraction = frac > 255u ? 255u : static_cast<uint8_t>(frac);
++	}
++	SyncTimestamps syncTimestamps{0, 0};
++	std::chrono::steady_clock::time_point lastSrArrival{};
++	bool hasReceivedSr = false;
++	{
++		std::lock_guard lock(mSyncMutex);
++		syncTimestamps = mSyncTimestamps;
++		lastSrArrival = mLastSrArrivalTime;
++		hasReceivedSr = mHasReceivedSr;
+ 	}
+-	else {
+-		fraction = (lost_interval << 8) / expected_interval;
++	uint64_t lsrNtp = 0;
++	uint32_t effectiveDlsr = 0;
++	if (hasReceivedSr && syncTimestamps.ntpTimestamp != 0) {
++		lsrNtp = syncTimestamps.ntpTimestamp;
++		if (lastSrDelay > 0) {
++			effectiveDlsr = static_cast<uint32_t>(lastSrDelay);
++		} else {
++			const auto elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
++			                           std::chrono::steady_clock::now() - lastSrArrival)
++			                           .count();
++			if (elapsedNs > 0) {
++				const uint64_t ns = static_cast<uint64_t>(elapsedNs);
++				const uint64_t secs = ns / 1000000000ull;
++				const uint64_t remNs = ns % 1000000000ull;
++				const uint64_t dlsr64 = (secs << 16u) + ((remNs << 16u) / 1000000000ull);
++				effectiveDlsr =
++				    dlsr64 > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(dlsr64);
++			}
++		}
+ 	}
+-	auto syncTimestamps = getSyncTimestamps();
+ 	auto reportBlock = rr->getReportBlock(0);
+ 	assert(reportBlock);
+-	reportBlock->preparePacket(mSsrc, fraction, lost, uint16_t(mGreatestSeqNo), mMaxSeq, 0, syncTimestamps.ntpTimestamp,
+-	                           lastSrDelay);
++	const uint16_t seqNoCycles = static_cast<uint16_t>(mCycles >> 16u);
++	reportBlock->preparePacket(mSsrc, fraction, static_cast<uint32_t>(lost) & 0x00FFFFFFu, mMaxSeq,
++	                           seqNoCycles, mJitter, lsrNtp, effectiveDlsr);
+ 	rr->log();
+ 	send(message);
+ }
+@@ -339,9 +449,14 @@ void RtcpReceivingSession::initSeq(uint16_t seq) {
+ 	mMaxSeq = seq;
+ 	mBadSeq = RTP_SEQ_MOD + 1;   /* so seq == bad_seq is false */
+ 	mCycles = 0;
++	mProbation = 0;
+ 	mReceived = 0;
+ 	mReceivedPrior = 0;
+ 	mExpectedPrior = 0;
++	mTransit = 0;
++	mJitter = 0;
++	mJitterFixed = 0;
++	mHasTransit = false;
+ }
+ 
+ bool RtcpReceivingSession::updateSeq(uint16_t seq) {
 diff --git a/src/rtcpsrreporter.cpp b/src/rtcpsrreporter.cpp
-index c61fcdb..9cf8e8d 100644
+index c61fcdb..4123c1c 100644
 --- a/src/rtcpsrreporter.cpp
 +++ b/src/rtcpsrreporter.cpp
 @@ -11,7 +11,7 @@
@@ -1040,7 +1438,7 @@ index c61fcdb..9cf8e8d 100644
  #include <chrono>
  #include <cmath>
  
-@@ -27,52 +27,100 @@ void RtcpSrReporter::setNeedsToReport() {
+@@ -27,52 +27,216 @@ void RtcpSrReporter::setNeedsToReport() {
  	// Dummy
  }
  
@@ -1049,16 +1447,140 @@ index c61fcdb..9cf8e8d 100644
 +	return mLastReportedTimestamp.load(std::memory_order_acquire);
 +}
  
- void RtcpSrReporter::outgoing(message_vector &messages, const message_callback &send) {
+-void RtcpSrReporter::outgoing(message_vector &messages, const message_callback &send) {
 -	if (messages.empty())
++RtcpSrReporter::RtcpReportStats RtcpSrReporter::lastReportStats() const {
++	RtcpReportStats out{};
++	for (;;) {
++		const uint32_t s1 = mReportSeq.load(std::memory_order_acquire);
++		if ((s1 & 1u) != 0)
++			continue;
++		const uint32_t frac = mFractionLost.load(std::memory_order_relaxed);
++		const int32_t cumLost = mCumulativeLost.load(std::memory_order_relaxed);
++		const uint32_t jitter = mJitter.load(std::memory_order_relaxed);
++		const uint32_t rttMs = mRttMs.load(std::memory_order_relaxed);
++		const uint32_t countLo = mReportCountLo.load(std::memory_order_relaxed);
++		const uint32_t countHi = mReportCountHi.load(std::memory_order_relaxed);
++		std::atomic_thread_fence(std::memory_order_acquire);
++		const uint32_t s2 = mReportSeq.load(std::memory_order_relaxed);
++		if (s1 == s2) {
++			out.fractionLost = frac;
++			out.cumulativeLost = cumLost;
++			out.jitter = jitter;
++			out.rttMs = rttMs;
++			out.reportCount = (static_cast<uint64_t>(countHi) << 32u) | static_cast<uint64_t>(countLo);
++			return out;
++		}
++	}
++}
++
++void RtcpSrReporter::incoming(message_vector &messages,
++                              [[maybe_unused]] const message_callback &send) {
 +	if (messages.empty() || !rtpConfig)
  		return;
  
-+	bool sawMatchingPacket = false;
- 	uint32_t timestamp = 0;
--	for (const auto &message : messages) {
+-	uint32_t timestamp = 0;
++	const SSRC targetSsrc = rtpConfig->ssrc;
+ 	for (const auto &message : messages) {
 -		if (message->type == Message::Control)
 -			continue;
+-
+-		if (message->size() < sizeof(RtpHeader))
++		if (!message || message->type != Message::Control || message->size() < sizeof(RtcpHeader))
+ 			continue;
+ 
+-		auto header = reinterpret_cast<RtpHeader *>(message->data());
+-		if(header->ssrc() != rtpConfig->ssrc)
+-			continue;
++		size_t offset = 0;
++		while (offset + sizeof(RtcpHeader) <= message->size()) {
++			auto header = reinterpret_cast<const RtcpHeader *>(message->data() + offset);
++			if (header->version() != 2)
++				break;
++			const size_t length = header->lengthInBytes();
++			if (length < sizeof(RtcpHeader) || offset + length > message->size())
++				break;
++
++			const uint8_t pt = header->payloadType();
++			size_t blocksOffset = 0;
++			if (pt == 201) { // RR: 4B RtcpHeader + 4B sender SSRC
++				blocksOffset = 8;
++			} else if (pt == 200) { // SR: 4B RtcpHeader + 4B sender SSRC + 20B sender info
++				blocksOffset = 28;
++			}
++
++			if (blocksOffset != 0 && length >= blocksOffset) {
++				const size_t maxBlocks = (length - blocksOffset) / sizeof(RtcpReportBlock);
++				const size_t count = std::min<size_t>(header->reportCount(), maxBlocks);
++				const auto *blocks = reinterpret_cast<const RtcpReportBlock *>(
++				    message->data() + offset + blocksOffset);
++				for (size_t i = 0; i < count; ++i) {
++					const auto &block = blocks[i];
++					if (block.getSSRC() != targetSsrc)
++						continue;
++
++					const uint32_t frac = static_cast<uint32_t>(block.getFractionLost());
++					const uint32_t rawLost = block.getPacketsLostCount() & 0x00FFFFFFu;
++					const int32_t cumLost = (rawLost & 0x00800000u)
++					                            ? static_cast<int32_t>(rawLost | 0xFF000000u)
++					                            : static_cast<int32_t>(rawLost);
++					const uint32_t jitter = block.jitter();
++
++					// RFC 3550 §6.4.1 RTT = A - LSR - DLSR (16.16 fixed-point seconds -> ms)
++					uint32_t rttMs = 0;
++					const uint32_t lsr = static_cast<uint32_t>(block.getNTPOfSR() >> 16u);
++					if (lsr != 0) {
++						const uint32_t nowNtpMid32 =
++						    static_cast<uint32_t>(impl::utils::ntp_time() >> 16u);
++						const uint32_t dlsr = block.delaySinceSR();
++						const uint32_t diff = nowNtpMid32 - lsr - dlsr;
++						// Accept non-negative RTT < 60 s (guards against negative wrap / clock skew).
++						// Clamp valid sub-millisecond loopback RTT measurements to 1 ms so callers
++						// can distinguish a measured LSR/DLSR round-trip from 0 (unknown / no LSR).
++						if (diff < (60u << 16u)) {
++							const uint32_t rounded = static_cast<uint32_t>(
++							    (static_cast<uint64_t>(diff) * 1000ull + 32768ull) >> 16u);
++							rttMs = rounded == 0u ? 1u : rounded;
++						}
++					}
++
++					uint32_t seq = mReportSeq.load(std::memory_order_relaxed);
++					while ((seq & 1u) != 0 ||
++					       !mReportSeq.compare_exchange_weak(seq, seq + 1u,
++					                                         std::memory_order_acquire,
++					                                         std::memory_order_relaxed)) {
++						seq = mReportSeq.load(std::memory_order_relaxed);
++					}
++					std::atomic_thread_fence(std::memory_order_release);
++					const uint64_t nextCount =
++					    ((static_cast<uint64_t>(mReportCountHi.load(std::memory_order_relaxed)) << 32u) |
++					     static_cast<uint64_t>(mReportCountLo.load(std::memory_order_relaxed))) +
++					    1ull;
++					mFractionLost.store(frac, std::memory_order_relaxed);
++					mCumulativeLost.store(cumLost, std::memory_order_relaxed);
++					mJitter.store(jitter, std::memory_order_relaxed);
++					mRttMs.store(rttMs, std::memory_order_relaxed);
++					mReportCountLo.store(static_cast<uint32_t>(nextCount & 0xFFFFFFFFull),
++					                     std::memory_order_relaxed);
++					mReportCountHi.store(static_cast<uint32_t>(nextCount >> 32u),
++					                     std::memory_order_relaxed);
++					mReportSeq.store(seq + 2u, std::memory_order_release);
++				}
++			}
++
++			offset += length;
++		}
++	}
++}
+ 
+-		timestamp = header->timestamp();
++void RtcpSrReporter::outgoing(message_vector &messages, const message_callback &send) {
++	if (messages.empty() || !rtpConfig)
++		return;
+ 
+-		addToReport(header, message->size());
++	bool sawMatchingPacket = false;
++	uint32_t timestamp = 0;
 +	uint32_t packetCountSnapshot = 0;
 +	uint32_t payloadOctetsSnapshot = 0;
 +	bool shouldSend = false;
@@ -1093,27 +1615,27 @@ index c61fcdb..9cf8e8d 100644
 +				shouldSend = true;
 +			}
 +		}
-+	}
+ 	}
  
--		if (message->size() < sizeof(RtpHeader))
--			continue;
+-	auto now = std::chrono::steady_clock::now();
+-	if (now >= mLastReportTime + 1s) {
+-		send(getSenderReport(timestamp));
+-		mLastReportedTimestamp = timestamp;
+-		mLastReportTime = now;
 +	if (shouldSend) {
 +		send(getSenderReport(timestamp, packetCountSnapshot, payloadOctetsSnapshot));
-+	}
-+}
+ 	}
+ }
  
--		auto header = reinterpret_cast<RtpHeader *>(message->data());
--		if(header->ssrc() != rtpConfig->ssrc)
--			continue;
-+void RtcpSrReporter::addToReport(RtpHeader *header, size_t size) {
-+	mPacketCount += 1;
- 
--		timestamp = header->timestamp();
+ void RtcpSrReporter::addToReport(RtpHeader *header, size_t size) {
+ 	mPacketCount += 1;
+-	assert(!header->padding());
+-	mPayloadOctets += uint32_t(size - header->getSize());
++
 +	size_t headerSize = header->getSize();
 +	if (headerSize > size)
 +		return;
- 
--		addToReport(header, message->size());
++
 +	if (header->extension()) {
 +		if (headerSize + sizeof(RtpExtensionHeader) > size)
 +			return;
@@ -1123,13 +1645,8 @@ index c61fcdb..9cf8e8d 100644
 +		if (extSize > size - headerSize)
 +			return;
 +		headerSize += extSize;
- 	}
- 
--	auto now = std::chrono::steady_clock::now();
--	if (now >= mLastReportTime + 1s) {
--		send(getSenderReport(timestamp));
--		mLastReportedTimestamp = timestamp;
--		mLastReportTime = now;
++	}
++
 +	size_t payloadSize = size - headerSize;
 +	if (header->padding() && payloadSize > 0) {
 +		uint8_t padLen = reinterpret_cast<const uint8_t *>(header)[size - 1];
@@ -1138,13 +1655,8 @@ index c61fcdb..9cf8e8d 100644
 +		} else {
 +			payloadSize = 0;
 +		}
- 	}
--}
- 
--void RtcpSrReporter::addToReport(RtpHeader *header, size_t size) {
--	mPacketCount += 1;
--	assert(!header->padding());
--	mPayloadOctets += uint32_t(size - header->getSize());
++	}
++
 +	mPayloadOctets += static_cast<uint32_t>(payloadSize);
  }
  
@@ -1167,7 +1679,7 @@ index c61fcdb..9cf8e8d 100644
  	sr->preparePacket(rtpConfig->ssrc, 0);
  
  	auto sdes = reinterpret_cast<RtcpSdes *>(msg->data() + srSize);
-@@ -80,7 +128,7 @@ message_ptr RtcpSrReporter::getSenderReport(uint32_t timestamp) {
+@@ -80,7 +244,7 @@ message_ptr RtcpSrReporter::getSenderReport(uint32_t timestamp) {
  	chunk->setSSRC(rtpConfig->ssrc);
  	auto item = chunk->getItem(0);
  	item->type = 1;
