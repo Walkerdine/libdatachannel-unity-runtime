@@ -1,5 +1,5 @@
 diff --git a/include/rtc/av1rtppacketizer.hpp b/include/rtc/av1rtppacketizer.hpp
-index c2b2b79c..547a3dec 100644
+index c2b2b79..547a3de 100644
 --- a/include/rtc/av1rtppacketizer.hpp
 +++ b/include/rtc/av1rtppacketizer.hpp
 @@ -37,9 +37,11 @@ public:
@@ -16,10 +16,20 @@ index c2b2b79c..547a3dec 100644
  	const Packetization mPacketization;
  	const size_t mMaxFragmentSize;
 diff --git a/include/rtc/rtc.h b/include/rtc/rtc.h
-index bf7d09d5..b6605e6e 100644
+index d3f3e4d..a0c48ff 100644
 --- a/include/rtc/rtc.h
 +++ b/include/rtc/rtc.h
-@@ -490,6 +490,11 @@ RTC_C_EXPORT int rtcGetCurrentTrackTimestamp(int id, uint32_t *timestamp);
+@@ -458,6 +458,9 @@ RTC_C_EXPORT int rtcChainRtcpReceivingSession(int tr);
+ // Chain RtcpSrReporter on track
+ RTC_C_EXPORT int rtcChainRtcpSrReporter(int tr);
+ 
++// Chain RtcpSrReporter on track for raw pre-packetized RTP (without a packetizer)
++RTC_C_EXPORT int rtcChainRawRtpSrReporter(int tr, uint32_t ssrc, uint32_t clockRate, const char *cname);
++
+ // Chain RtcpNackResponder on track
+ RTC_C_EXPORT int rtcChainRtcpNackResponder(int tr, unsigned int maxStoredPacketsCount);
+ 
+@@ -482,6 +485,11 @@ RTC_C_EXPORT int rtcGetCurrentTrackTimestamp(int id, uint32_t *timestamp);
  // Set RTP timestamp for track identified by given id
  RTC_C_EXPORT int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp);
  
@@ -32,7 +42,7 @@ index bf7d09d5..b6605e6e 100644
  RTC_C_EXPORT int rtcGetLastTrackSenderReportTimestamp(int id, uint32_t *timestamp);
  
 diff --git a/include/rtc/rtcpnackresponder.hpp b/include/rtc/rtcpnackresponder.hpp
-index 045d9566..30ebe8f5 100644
+index 045d956..30ebe8f 100644
 --- a/include/rtc/rtcpnackresponder.hpp
 +++ b/include/rtc/rtcpnackresponder.hpp
 @@ -15,6 +15,7 @@
@@ -52,8 +62,40 @@ index 045d9566..30ebe8f5 100644
  
  	// Packet storage
  	class RTC_CPP_EXPORT Storage {
+diff --git a/include/rtc/rtcpsrreporter.hpp b/include/rtc/rtcpsrreporter.hpp
+index 70f05c2..43e9161 100644
+--- a/include/rtc/rtcpsrreporter.hpp
++++ b/include/rtc/rtcpsrreporter.hpp
+@@ -15,7 +15,9 @@
+ #include "rtp.hpp"
+ #include "rtppacketizationconfig.hpp"
+ 
++#include <atomic>
+ #include <chrono>
++#include <mutex>
+ 
+ namespace rtc {
+ 
+@@ -34,12 +36,14 @@ public:
+ 
+ private:
+ 	void addToReport(RtpHeader *header, size_t size);
+-	message_ptr getSenderReport(uint32_t timestamp);
++	message_ptr getSenderReport(uint32_t timestamp, uint32_t packetCount, uint32_t payloadOctets);
+ 
++	mutable std::mutex mMutex;
+ 	uint32_t mPacketCount = 0;
+ 	uint32_t mPayloadOctets = 0;
+-	uint32_t mLastReportedTimestamp = 0;
+-	std::chrono::steady_clock::time_point mLastReportTime;
++	std::atomic<uint32_t> mLastReportedTimestamp{0};
++	std::chrono::steady_clock::time_point mLastReportTime{};
++	bool mHasReported = false;
+ };
+ 
+ } // namespace rtc
 diff --git a/include/rtc/rtppacketizationconfig.hpp b/include/rtc/rtppacketizationconfig.hpp
-index 238b9195..7bba05b1 100644
+index 238b919..7bba05b 100644
 --- a/include/rtc/rtppacketizationconfig.hpp
 +++ b/include/rtc/rtppacketizationconfig.hpp
 @@ -14,6 +14,8 @@
@@ -160,7 +202,7 @@ index 238b9195..7bba05b1 100644
  	/// Convert timestamp to seconds
  	/// @param timestamp Timestamp
 diff --git a/include/rtc/rtppacketizer.hpp b/include/rtc/rtppacketizer.hpp
-index df3fcc1e..a29ad1c7 100644
+index df3fcc1..a29ad1c 100644
 --- a/include/rtc/rtppacketizer.hpp
 +++ b/include/rtc/rtppacketizer.hpp
 @@ -45,6 +45,10 @@ protected:
@@ -201,7 +243,7 @@ index df3fcc1e..a29ad1c7 100644
  	static const auto RtpExtHeaderCvoSize = 8;
  
 diff --git a/src/av1rtppacketizer.cpp b/src/av1rtppacketizer.cpp
-index afaf7de6..97f706e7 100644
+index afaf7de..97f706e 100644
 --- a/src/av1rtppacketizer.cpp
 +++ b/src/av1rtppacketizer.cpp
 @@ -14,10 +14,12 @@
@@ -578,7 +620,7 @@ index afaf7de6..97f706e7 100644
  
  } // namespace rtc
 diff --git a/src/capi.cpp b/src/capi.cpp
-index 5d727a17..bd16796c 100644
+index f3385b4..82a1971 100644
 --- a/src/capi.cpp
 +++ b/src/capi.cpp
 @@ -250,7 +250,7 @@ shared_ptr<RtcpSrReporter> getRtcpSrReporter(int id) {
@@ -628,7 +670,7 @@ index 5d727a17..bd16796c 100644
  	config->colorSpaceId = init->colorSpaceId;
  	config->colorChromaSitingHorz = init->colorChromaSitingHorz;
  	config->colorChromaSitingVert = init->colorChromaSitingVert;
-@@ -1329,7 +1331,7 @@ int rtcSetH264Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1316,7 +1318,7 @@ int rtcSetH264Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -637,7 +679,7 @@ index 5d727a17..bd16796c 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto nalSeparator = init ? init->nalSeparator : RTC_NAL_SEPARATOR_LENGTH;
-@@ -1346,7 +1348,7 @@ int rtcSetH265Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1333,7 +1335,7 @@ int rtcSetH265Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -646,7 +688,7 @@ index 5d727a17..bd16796c 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto nalSeparator = init ? init->nalSeparator : RTC_NAL_SEPARATOR_LENGTH;
-@@ -1363,7 +1365,7 @@ int rtcSetAV1Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1350,7 +1352,7 @@ int rtcSetAV1Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -655,7 +697,7 @@ index 5d727a17..bd16796c 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto maxFragmentSize =
-@@ -1382,7 +1384,7 @@ int rtcSetVP8Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1369,7 +1371,7 @@ int rtcSetVP8Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -664,7 +706,7 @@ index 5d727a17..bd16796c 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto maxFragmentSize =
-@@ -1397,7 +1399,7 @@ int rtcSetVP9Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1384,7 +1386,7 @@ int rtcSetVP9Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -673,7 +715,7 @@ index 5d727a17..bd16796c 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto maxFragmentSize =
-@@ -1412,7 +1414,7 @@ int rtcSetOpusPacketizer(int tr, const rtcPacketizerInit *init) {
+@@ -1399,7 +1401,7 @@ int rtcSetOpusPacketizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -682,7 +724,7 @@ index 5d727a17..bd16796c 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<OpusRtpPacketizer>(rtpConfig);
-@@ -1425,7 +1427,7 @@ int rtcSetAACPacketizer(int tr, const rtcPacketizerInit *init) {
+@@ -1412,7 +1414,7 @@ int rtcSetAACPacketizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -691,7 +733,7 @@ index 5d727a17..bd16796c 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<AACRtpPacketizer>(rtpConfig);
-@@ -1438,7 +1440,7 @@ int rtcSetPCMUPacketizer(int tr, const rtcPacketizerInit *init) {
+@@ -1425,7 +1427,7 @@ int rtcSetPCMUPacketizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -700,7 +742,7 @@ index 5d727a17..bd16796c 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<PCMURtpPacketizer>(rtpConfig);
-@@ -1451,7 +1453,7 @@ int rtcSetPCMAPacketizer(int tr, const rtcPacketizerInit *init) {
+@@ -1438,7 +1440,7 @@ int rtcSetPCMAPacketizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -709,7 +751,7 @@ index 5d727a17..bd16796c 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<PCMARtpPacketizer>(rtpConfig);
-@@ -1464,7 +1466,7 @@ int rtcSetG722Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1451,7 +1453,7 @@ int rtcSetG722Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -718,7 +760,34 @@ index 5d727a17..bd16796c 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<G722RtpPacketizer>(rtpConfig);
-@@ -1667,6 +1669,20 @@ int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp) {
+@@ -1574,6 +1576,26 @@ int rtcChainRtcpSrReporter(int tr) {
+ 	});
+ }
+ 
++int rtcChainRawRtpSrReporter(int tr, uint32_t ssrc, uint32_t clockRate, const char *cname) {
++	return wrap([&] {
++		if (clockRate == 0)
++			return RTC_ERR_INVALID;
++		auto track = getTrack(tr);
++		string cnameStr = cname ? string(cname) : string();
++		if (cnameStr.size() > 0xFF)
++			cnameStr.resize(0xFF);
++		auto rtpConfig =
++		    std::make_shared<RtpPacketizationConfig>(ssrc, std::move(cnameStr), 0, clockRate);
++		if (!track->mid().empty())
++			rtpConfig->mid = track->mid();
++		emplaceRtpConfig(rtpConfig, tr);
++		auto reporter = std::make_shared<RtcpSrReporter>(rtpConfig);
++		track->chainMediaHandler(reporter);
++		emplaceRtcpSrReporter(reporter, tr);
++		return RTC_ERR_SUCCESS;
++	});
++}
++
+ int rtcChainRtcpNackResponder(int tr, unsigned int maxStoredPacketsCount) {
+ 	return wrap([&] {
+ 		auto track = getTrack(tr);
+@@ -1654,6 +1676,20 @@ int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp) {
  	});
  }
  
@@ -740,7 +809,7 @@ index 5d727a17..bd16796c 100644
  	return wrap([&] {
  		auto sender = getRtcpSrReporter(id);
 diff --git a/src/h264rtppacketizer.cpp b/src/h264rtppacketizer.cpp
-index 07bc1310..b29b6905 100644
+index 07bc131..b29b690 100644
 --- a/src/h264rtppacketizer.cpp
 +++ b/src/h264rtppacketizer.cpp
 @@ -33,7 +33,10 @@ H264RtpPacketizer::H264RtpPacketizer(Separator separator,
@@ -756,7 +825,7 @@ index 07bc1310..b29b6905 100644
  
  std::vector<NalUnit> H264RtpPacketizer::splitFrame(const binary &frame) {
 diff --git a/src/h265rtppacketizer.cpp b/src/h265rtppacketizer.cpp
-index 4061551c..a7c4a0dd 100644
+index 4061551..a7c4a0d 100644
 --- a/src/h265rtppacketizer.cpp
 +++ b/src/h265rtppacketizer.cpp
 @@ -33,7 +33,10 @@ H265RtpPacketizer::H265RtpPacketizer(NalUnit::Separator separator,
@@ -772,7 +841,7 @@ index 4061551c..a7c4a0dd 100644
  
  std::vector<H265NalUnit> H265RtpPacketizer::splitFrame(const binary &frame) {
 diff --git a/src/plihandler.cpp b/src/plihandler.cpp
-index 986d8094..cd25ee81 100644
+index 986d809..cd25ee8 100644
 --- a/src/plihandler.cpp
 +++ b/src/plihandler.cpp
 @@ -17,12 +17,15 @@ PliHandler::PliHandler(std::function<void(void)> onPli) : mOnPli(onPli) {}
@@ -793,7 +862,7 @@ index 986d8094..cd25ee81 100644
  
  			uint8_t payload_type = header->payloadType();
 diff --git a/src/rembhandler.cpp b/src/rembhandler.cpp
-index a56139cf..99ce83a4 100644
+index a56139c..99ce83a 100644
 --- a/src/rembhandler.cpp
 +++ b/src/rembhandler.cpp
 @@ -25,11 +25,14 @@ RembHandler::RembHandler(std::function<void(unsigned int)> onRemb) : mOnRemb(onR
@@ -822,7 +891,7 @@ index a56139cf..99ce83a4 100644
  	}
  }
 diff --git a/src/rtcpnackresponder.cpp b/src/rtcpnackresponder.cpp
-index da33cb4d..86ff968b 100644
+index da33cb4..86ff968 100644
 --- a/src/rtcpnackresponder.cpp
 +++ b/src/rtcpnackresponder.cpp
 @@ -82,14 +82,24 @@ void RtcpNackResponder::incoming(message_vector &messages, const message_callbac
@@ -875,7 +944,7 @@ index da33cb4d..86ff968b 100644
  
  message_ptr RtcpNackResponder::wrapInRtx(const message_ptr &original) {
 diff --git a/src/rtcpreceivingsession.cpp b/src/rtcpreceivingsession.cpp
-index 889d34d4..fd00d8e0 100644
+index 889d34d..fd00d8e 100644
 --- a/src/rtcpreceivingsession.cpp
 +++ b/src/rtcpreceivingsession.cpp
 @@ -192,40 +192,48 @@ void RtcpReceivingSession::incoming(message_vector &messages, const message_call
@@ -958,8 +1027,157 @@ index 889d34d4..fd00d8e0 100644
  			}
  			break;
  		}
+diff --git a/src/rtcpsrreporter.cpp b/src/rtcpsrreporter.cpp
+index c61fcdb..9cf8e8d 100644
+--- a/src/rtcpsrreporter.cpp
++++ b/src/rtcpsrreporter.cpp
+@@ -11,7 +11,7 @@
+ #include "rtcpsrreporter.hpp"
+ #include "impl/utils.hpp"
+ 
+-#include <cassert>
++#include <algorithm>
+ #include <chrono>
+ #include <cmath>
+ 
+@@ -27,52 +27,100 @@ void RtcpSrReporter::setNeedsToReport() {
+ 	// Dummy
+ }
+ 
+-uint32_t RtcpSrReporter::lastReportedTimestamp() const { return mLastReportedTimestamp; }
++uint32_t RtcpSrReporter::lastReportedTimestamp() const {
++	return mLastReportedTimestamp.load(std::memory_order_acquire);
++}
+ 
+ void RtcpSrReporter::outgoing(message_vector &messages, const message_callback &send) {
+-	if (messages.empty())
++	if (messages.empty() || !rtpConfig)
+ 		return;
+ 
++	bool sawMatchingPacket = false;
+ 	uint32_t timestamp = 0;
+-	for (const auto &message : messages) {
+-		if (message->type == Message::Control)
+-			continue;
++	uint32_t packetCountSnapshot = 0;
++	uint32_t payloadOctetsSnapshot = 0;
++	bool shouldSend = false;
++
++	{
++		std::lock_guard lock(mMutex);
++		for (const auto &message : messages) {
++			if (!message || message->type == Message::Control)
++				continue;
++
++			if (message->size() < sizeof(RtpHeader) || IsRtcp(*message))
++				continue;
++
++			auto header = reinterpret_cast<RtpHeader *>(message->data());
++			if (header->version() != 2 || header->ssrc() != rtpConfig->ssrc)
++				continue;
++
++			timestamp = header->timestamp();
++			sawMatchingPacket = true;
++
++			addToReport(header, message->size());
++		}
++
++		if (sawMatchingPacket) {
++			auto now = std::chrono::steady_clock::now();
++			if (!mHasReported || now >= mLastReportTime + 1s) {
++				mHasReported = true;
++				mLastReportTime = now;
++				mLastReportedTimestamp.store(timestamp, std::memory_order_release);
++				packetCountSnapshot = mPacketCount;
++				payloadOctetsSnapshot = mPayloadOctets;
++				shouldSend = true;
++			}
++		}
++	}
+ 
+-		if (message->size() < sizeof(RtpHeader))
+-			continue;
++	if (shouldSend) {
++		send(getSenderReport(timestamp, packetCountSnapshot, payloadOctetsSnapshot));
++	}
++}
+ 
+-		auto header = reinterpret_cast<RtpHeader *>(message->data());
+-		if(header->ssrc() != rtpConfig->ssrc)
+-			continue;
++void RtcpSrReporter::addToReport(RtpHeader *header, size_t size) {
++	mPacketCount += 1;
+ 
+-		timestamp = header->timestamp();
++	size_t headerSize = header->getSize();
++	if (headerSize > size)
++		return;
+ 
+-		addToReport(header, message->size());
++	if (header->extension()) {
++		if (headerSize + sizeof(RtpExtensionHeader) > size)
++			return;
++		auto ext = reinterpret_cast<const RtpExtensionHeader *>(
++		    reinterpret_cast<const uint8_t *>(header) + headerSize);
++		size_t extSize = sizeof(RtpExtensionHeader) + ext->getSize();
++		if (extSize > size - headerSize)
++			return;
++		headerSize += extSize;
+ 	}
+ 
+-	auto now = std::chrono::steady_clock::now();
+-	if (now >= mLastReportTime + 1s) {
+-		send(getSenderReport(timestamp));
+-		mLastReportedTimestamp = timestamp;
+-		mLastReportTime = now;
++	size_t payloadSize = size - headerSize;
++	if (header->padding() && payloadSize > 0) {
++		uint8_t padLen = reinterpret_cast<const uint8_t *>(header)[size - 1];
++		if (padLen > 0 && padLen <= payloadSize) {
++			payloadSize -= padLen;
++		} else {
++			payloadSize = 0;
++		}
+ 	}
+-}
+ 
+-void RtcpSrReporter::addToReport(RtpHeader *header, size_t size) {
+-	mPacketCount += 1;
+-	assert(!header->padding());
+-	mPayloadOctets += uint32_t(size - header->getSize());
++	mPayloadOctets += static_cast<uint32_t>(payloadSize);
+ }
+ 
+-message_ptr RtcpSrReporter::getSenderReport(uint32_t timestamp) {
++message_ptr RtcpSrReporter::getSenderReport(uint32_t timestamp, uint32_t packetCount,
++                                            uint32_t payloadOctets) {
++	const size_t cnameLen = std::min<size_t>(rtpConfig->cname.size(), 0xFFu);
++	const string cname = rtpConfig->cname.substr(0, cnameLen);
+ 	auto srSize = RtcpSr::Size(0);
+-	auto msg = make_message(srSize + RtcpSdes::Size({{uint8_t(rtpConfig->cname.size())}}),
++	auto msg = make_message(srSize + RtcpSdes::Size({{uint8_t(cnameLen)}}),
+ 	                        Message::Control);
+ 	auto sr = reinterpret_cast<RtcpSr *>(msg->data());
+ 	sr->setNtpTimestamp(impl::utils::ntp_time());
+ 	sr->setRtpTimestamp(timestamp);
+-	sr->setPacketCount(mPacketCount);
+-	sr->setOctetCount(mPayloadOctets);
++	sr->setPacketCount(packetCount);
++	sr->setOctetCount(payloadOctets);
+ 	sr->preparePacket(rtpConfig->ssrc, 0);
+ 
+ 	auto sdes = reinterpret_cast<RtcpSdes *>(msg->data() + srSize);
+@@ -80,7 +128,7 @@ message_ptr RtcpSrReporter::getSenderReport(uint32_t timestamp) {
+ 	chunk->setSSRC(rtpConfig->ssrc);
+ 	auto item = chunk->getItem(0);
+ 	item->type = 1;
+-	item->setText(rtpConfig->cname);
++	item->setText(cname);
+ 	sdes->preparePacket(1);
+ 
+ 	return msg;
 diff --git a/src/rtppacketizer.cpp b/src/rtppacketizer.cpp
-index b0153ac9..18b503dc 100644
+index b0153ac..18b503d 100644
 --- a/src/rtppacketizer.cpp
 +++ b/src/rtppacketizer.cpp
 @@ -11,6 +11,7 @@
@@ -1229,7 +1447,7 @@ index b0153ac9..18b503dc 100644
  			if (frameInfo->payloadType && frameInfo->payloadType != rtpConfig->payloadType)
  				continue;
 diff --git a/src/vp8rtppacketizer.cpp b/src/vp8rtppacketizer.cpp
-index 5d5428fc..2a446b16 100644
+index 5d5428f..2a446b1 100644
 --- a/src/vp8rtppacketizer.cpp
 +++ b/src/vp8rtppacketizer.cpp
 @@ -49,59 +49,26 @@ std::vector<binary> VP8RtpPacketizer::fragment(binary frame) {
@@ -1297,7 +1515,7 @@ index 5d5428fc..2a446b16 100644
  			descriptor |= S;
  		payload[0] = std::byte(descriptor);
 diff --git a/src/vp9rtppacketizer.cpp b/src/vp9rtppacketizer.cpp
-index 11c3eec3..45262bf1 100644
+index 11c3eec..45262bf 100644
 --- a/src/vp9rtppacketizer.cpp
 +++ b/src/vp9rtppacketizer.cpp
 @@ -48,39 +48,35 @@ std::vector<binary> VP9RtpPacketizer::fragment(binary frame) {
