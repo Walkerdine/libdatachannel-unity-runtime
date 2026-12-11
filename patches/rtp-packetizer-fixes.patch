@@ -1,5 +1,5 @@
 diff --git a/include/rtc/av1rtppacketizer.hpp b/include/rtc/av1rtppacketizer.hpp
-index c2b2b79c..547a3dec 100644
+index c2b2b79..547a3de 100644
 --- a/include/rtc/av1rtppacketizer.hpp
 +++ b/include/rtc/av1rtppacketizer.hpp
 @@ -37,9 +37,11 @@ public:
@@ -16,10 +16,10 @@ index c2b2b79c..547a3dec 100644
  	const Packetization mPacketization;
  	const size_t mMaxFragmentSize;
 diff --git a/include/rtc/rtc.h b/include/rtc/rtc.h
-index bf7d09d5..a7096ae2 100644
+index d3f3e4d..d6650ee 100644
 --- a/include/rtc/rtc.h
 +++ b/include/rtc/rtc.h
-@@ -466,6 +466,9 @@ RTC_C_EXPORT int rtcChainRtcpReceivingSession(int tr);
+@@ -458,6 +458,9 @@ RTC_C_EXPORT int rtcChainRtcpReceivingSession(int tr);
  // Chain RtcpSrReporter on track
  RTC_C_EXPORT int rtcChainRtcpSrReporter(int tr);
  
@@ -29,7 +29,7 @@ index bf7d09d5..a7096ae2 100644
  // Chain RtcpNackResponder on track
  RTC_C_EXPORT int rtcChainRtcpNackResponder(int tr, unsigned int maxStoredPacketsCount);
  
-@@ -490,12 +493,64 @@ RTC_C_EXPORT int rtcGetCurrentTrackTimestamp(int id, uint32_t *timestamp);
+@@ -482,12 +485,65 @@ RTC_C_EXPORT int rtcGetCurrentTrackTimestamp(int id, uint32_t *timestamp);
  // Set RTP timestamp for track identified by given id
  RTC_C_EXPORT int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp);
  
@@ -61,7 +61,7 @@ index bf7d09d5..a7096ae2 100644
 +                                                void *userCtx);
 +
 +// Direct native RTCP feedback callbacks (PLI/FIR, REMB, RFC 4585 Generic NACK)
-+typedef void(RTC_API *rtcNativePliFn)(int32_t trackId, void *userCtx);
++typedef void(RTC_API *rtcNativePliFn)(int32_t trackId, uint32_t mediaSsrc, void *userCtx);
 +typedef void(RTC_API *rtcNativeRembFn)(int32_t trackId, uint32_t bitrateBps, void *userCtx);
 +typedef void(RTC_API *rtcNativeNackFn)(int32_t trackId, uint32_t mediaSsrc, const uint16_t *seqNos,
 +                                       int32_t count, void *userCtx);
@@ -86,6 +86,7 @@ index bf7d09d5..a7096ae2 100644
 +	int32_t(RTC_API *get_rtcp_report_stats)(void *token, rtcRtcpReportStats *outStats);
 +	int32_t(RTC_API *set_header_extensions)(void *token, uint8_t midId, uint8_t playoutDelayId,
 +	                                        uint16_t playoutDelayMin, uint16_t playoutDelayMax);
++	int32_t(RTC_API *register_outbound_ssrc)(void *token, uint32_t primarySsrc, uint32_t rtxSsrc);
 +} rtcMediaBridge;
 +
 +// Returns static unversioned native media bridge vtable pointer
@@ -95,7 +96,7 @@ index bf7d09d5..a7096ae2 100644
  // buffer is NULL
  RTC_C_EXPORT int rtcGetTrackPayloadTypesForCodec(int tr, const char *ccodec, int *buffer, int size);
 diff --git a/include/rtc/rtcpnackresponder.hpp b/include/rtc/rtcpnackresponder.hpp
-index 045d9566..c0928edf 100644
+index 045d956..c0928ed 100644
 --- a/include/rtc/rtcpnackresponder.hpp
 +++ b/include/rtc/rtcpnackresponder.hpp
 @@ -15,6 +15,7 @@
@@ -127,7 +128,7 @@ index 045d9566..c0928edf 100644
  	// Packet storage
  	class RTC_CPP_EXPORT Storage {
 diff --git a/include/rtc/rtcpreceivingsession.hpp b/include/rtc/rtcpreceivingsession.hpp
-index e1e25f29..527f6c10 100644
+index e1e25f2..527f6c1 100644
 --- a/include/rtc/rtcpreceivingsession.hpp
 +++ b/include/rtc/rtcpreceivingsession.hpp
 @@ -19,8 +19,10 @@
@@ -197,16 +198,17 @@ index e1e25f29..527f6c10 100644
  	std::unordered_map<SSRC, uint32_t> mRfc5104FirCmdNums; // SSRC -> seq no mapping
  };
 diff --git a/include/rtc/rtcpsrreporter.hpp b/include/rtc/rtcpsrreporter.hpp
-index 70f05c24..a38db5c6 100644
+index 70f05c2..8599c4e 100644
 --- a/include/rtc/rtcpsrreporter.hpp
 +++ b/include/rtc/rtcpsrreporter.hpp
-@@ -15,18 +15,30 @@
+@@ -15,31 +15,67 @@
  #include "rtp.hpp"
  #include "rtppacketizationconfig.hpp"
  
 +#include <atomic>
  #include <chrono>
 +#include <mutex>
++#include <vector>
  
  namespace rtc {
  
@@ -225,18 +227,29 @@ index 70f05c24..a38db5c6 100644
  
  	uint32_t lastReportedTimestamp() const;
 +	RtcpReportStats lastReportStats() const;
++	void addAdditionalSsrc(SSRC ssrc);
  	[[deprecated]] void setNeedsToReport();
  
 +	void incoming(message_vector &messages, const message_callback &send) override;
  	void outgoing(message_vector &messages, const message_callback &send) override;
  
  	// TODO: remove this
-@@ -34,12 +46,23 @@ public:
+ 	const shared_ptr<RtpPacketizationConfig> rtpConfig;
  
  private:
++	struct ExtraSsrcState {
++		SSRC ssrc = 0;
++		uint32_t packetCount = 0;
++		uint32_t payloadOctets = 0;
++		std::chrono::steady_clock::time_point lastReportTime{};
++		bool hasReported = false;
++	};
++
++	static uint32_t computePayloadOctets(const RtpHeader *header, size_t size);
  	void addToReport(RtpHeader *header, size_t size);
 -	message_ptr getSenderReport(uint32_t timestamp);
-+	message_ptr getSenderReport(uint32_t timestamp, uint32_t packetCount, uint32_t payloadOctets);
++	message_ptr getSenderReport(SSRC ssrc, uint32_t timestamp, uint32_t packetCount,
++	                            uint32_t payloadOctets);
  
 +	mutable std::mutex mMutex;
  	uint32_t mPacketCount = 0;
@@ -246,6 +259,7 @@ index 70f05c24..a38db5c6 100644
 +	std::atomic<uint32_t> mLastReportedTimestamp{0};
 +	std::chrono::steady_clock::time_point mLastReportTime{};
 +	bool mHasReported = false;
++	std::vector<ExtraSsrcState> mExtraSsrcs;
 +
 +	// Lock-free 32-bit seqlock for tear-free RR/SR report block snapshots (safe on 32-bit targets)
 +	std::atomic<uint32_t> mReportSeq{0};
@@ -259,7 +273,7 @@ index 70f05c24..a38db5c6 100644
  
  } // namespace rtc
 diff --git a/include/rtc/rtppacketizationconfig.hpp b/include/rtc/rtppacketizationconfig.hpp
-index 238b9195..7bba05b1 100644
+index 238b919..7bba05b 100644
 --- a/include/rtc/rtppacketizationconfig.hpp
 +++ b/include/rtc/rtppacketizationconfig.hpp
 @@ -14,6 +14,8 @@
@@ -366,7 +380,7 @@ index 238b9195..7bba05b1 100644
  	/// Convert timestamp to seconds
  	/// @param timestamp Timestamp
 diff --git a/include/rtc/rtppacketizer.hpp b/include/rtc/rtppacketizer.hpp
-index df3fcc1e..a29ad1c7 100644
+index df3fcc1..a29ad1c 100644
 --- a/include/rtc/rtppacketizer.hpp
 +++ b/include/rtc/rtppacketizer.hpp
 @@ -45,6 +45,10 @@ protected:
@@ -407,7 +421,7 @@ index df3fcc1e..a29ad1c7 100644
  	static const auto RtpExtHeaderCvoSize = 8;
  
 diff --git a/include/rtc/track.hpp b/include/rtc/track.hpp
-index f06d78f0..a613b087 100644
+index f06d78f..cbe9382 100644
 --- a/include/rtc/track.hpp
 +++ b/include/rtc/track.hpp
 @@ -16,6 +16,16 @@
@@ -427,13 +441,14 @@ index f06d78f0..a613b087 100644
  namespace rtc {
  
  namespace impl {
-@@ -26,6 +36,15 @@ class Track;
+@@ -26,6 +36,16 @@ class Track;
  
  class RTC_CPP_EXPORT Track final : private CheshireCat<impl::Track>, public Channel {
  public:
 +	using NativePacketSinkFn = int32_t(RTC_TRACK_CB_API *)(int32_t trackId, const uint8_t *data,
 +	                                                       int32_t size, void *userCtx);
-+	using NativePliFn = void(RTC_TRACK_CB_API *)(int32_t trackId, void *userCtx);
++	using NativePliFn = void(RTC_TRACK_CB_API *)(int32_t trackId, uint32_t mediaSsrc,
++	                                             void *userCtx);
 +	using NativeRembFn = void(RTC_TRACK_CB_API *)(int32_t trackId, uint32_t bitrateBps,
 +	                                              void *userCtx);
 +	using NativeNackFn = void(RTC_TRACK_CB_API *)(int32_t trackId, uint32_t mediaSsrc,
@@ -443,7 +458,7 @@ index f06d78f0..a613b087 100644
  	Track(impl_ptr<impl::Track> impl);
  	~Track() override;
  
-@@ -38,6 +57,7 @@ public:
+@@ -38,6 +58,7 @@ public:
  	void close(void) override;
  	bool send(message_variant data) override;
  	bool send(const byte *data, size_t size) override;
@@ -451,7 +466,7 @@ index f06d78f0..a613b087 100644
  
  	bool isOpen(void) const override;
  	bool isClosed(void) const override;
-@@ -47,6 +67,13 @@ public:
+@@ -47,6 +68,14 @@ public:
  	void sendFrame(const byte *data, size_t size, FrameInfo info);
  	void onFrame(std::function<void(binary data, FrameInfo info)> callback);
  
@@ -461,12 +476,13 @@ index f06d78f0..a613b087 100644
 +	void setNativeNackPassthrough(bool bypass);
 +	void setRtxReceiveHint(SSRC primarySsrc, SSRC rtxSsrc, int32_t rtxPayloadType,
 +	                       bool nativeRtxHandling);
++	void registerOutboundSsrc(SSRC primarySsrc, SSRC rtxSsrc);
 +
  	bool requestKeyframe(SSRC ssrc=0, bool retransmit=false);
  	bool requestKeyframe(const std::vector<SSRC>& targetSSRCs, bool retransmit=false);
  	bool requestBitrate(unsigned int bitrate);
 diff --git a/src/av1rtppacketizer.cpp b/src/av1rtppacketizer.cpp
-index afaf7de6..97f706e7 100644
+index afaf7de..97f706e 100644
 --- a/src/av1rtppacketizer.cpp
 +++ b/src/av1rtppacketizer.cpp
 @@ -14,10 +14,12 @@
@@ -843,7 +859,7 @@ index afaf7de6..97f706e7 100644
  
  } // namespace rtc
 diff --git a/src/capi.cpp b/src/capi.cpp
-index 5d727a17..28ea37c1 100644
+index f3385b4..daf4ef3 100644
 --- a/src/capi.cpp
 +++ b/src/capi.cpp
 @@ -250,7 +250,7 @@ shared_ptr<RtcpSrReporter> getRtcpSrReporter(int id) {
@@ -901,7 +917,7 @@ index 5d727a17..28ea37c1 100644
  	}
  
  private:
-@@ -1329,7 +1332,7 @@ int rtcSetH264Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1316,7 +1319,7 @@ int rtcSetH264Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -910,7 +926,7 @@ index 5d727a17..28ea37c1 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto nalSeparator = init ? init->nalSeparator : RTC_NAL_SEPARATOR_LENGTH;
-@@ -1346,7 +1349,7 @@ int rtcSetH265Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1333,7 +1336,7 @@ int rtcSetH265Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -919,7 +935,7 @@ index 5d727a17..28ea37c1 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto nalSeparator = init ? init->nalSeparator : RTC_NAL_SEPARATOR_LENGTH;
-@@ -1363,7 +1366,7 @@ int rtcSetAV1Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1350,7 +1353,7 @@ int rtcSetAV1Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -928,7 +944,7 @@ index 5d727a17..28ea37c1 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto maxFragmentSize =
-@@ -1382,7 +1385,7 @@ int rtcSetVP8Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1369,7 +1372,7 @@ int rtcSetVP8Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -937,7 +953,7 @@ index 5d727a17..28ea37c1 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto maxFragmentSize =
-@@ -1397,7 +1400,7 @@ int rtcSetVP9Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1384,7 +1387,7 @@ int rtcSetVP9Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -946,7 +962,7 @@ index 5d727a17..28ea37c1 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto maxFragmentSize =
-@@ -1412,7 +1415,7 @@ int rtcSetOpusPacketizer(int tr, const rtcPacketizerInit *init) {
+@@ -1399,7 +1402,7 @@ int rtcSetOpusPacketizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -955,7 +971,7 @@ index 5d727a17..28ea37c1 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<OpusRtpPacketizer>(rtpConfig);
-@@ -1425,7 +1428,7 @@ int rtcSetAACPacketizer(int tr, const rtcPacketizerInit *init) {
+@@ -1412,7 +1415,7 @@ int rtcSetAACPacketizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -964,7 +980,7 @@ index 5d727a17..28ea37c1 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<AACRtpPacketizer>(rtpConfig);
-@@ -1438,7 +1441,7 @@ int rtcSetPCMUPacketizer(int tr, const rtcPacketizerInit *init) {
+@@ -1425,7 +1428,7 @@ int rtcSetPCMUPacketizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -973,7 +989,7 @@ index 5d727a17..28ea37c1 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<PCMURtpPacketizer>(rtpConfig);
-@@ -1451,7 +1454,7 @@ int rtcSetPCMAPacketizer(int tr, const rtcPacketizerInit *init) {
+@@ -1438,7 +1441,7 @@ int rtcSetPCMAPacketizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -982,7 +998,7 @@ index 5d727a17..28ea37c1 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<PCMARtpPacketizer>(rtpConfig);
-@@ -1464,7 +1467,7 @@ int rtcSetG722Packetizer(int tr, const rtcPacketizerInit *init) {
+@@ -1451,7 +1454,7 @@ int rtcSetG722Packetizer(int tr, const rtcPacketizerInit *init) {
  	return wrap([&] {
  		auto track = getTrack(tr);
  		// create RTP configuration
@@ -991,7 +1007,7 @@ index 5d727a17..28ea37c1 100644
  		emplaceRtpConfig(rtpConfig, tr);
  		// create packetizer
  		auto packetizer = std::make_shared<G722RtpPacketizer>(rtpConfig);
-@@ -1587,6 +1590,26 @@ int rtcChainRtcpSrReporter(int tr) {
+@@ -1574,6 +1577,26 @@ int rtcChainRtcpSrReporter(int tr) {
  	});
  }
  
@@ -1018,7 +1034,7 @@ index 5d727a17..28ea37c1 100644
  int rtcChainRtcpNackResponder(int tr, unsigned int maxStoredPacketsCount) {
  	return wrap([&] {
  		auto track = getTrack(tr);
-@@ -1667,6 +1690,20 @@ int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp) {
+@@ -1654,6 +1677,20 @@ int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp) {
  	});
  }
  
@@ -1039,7 +1055,7 @@ index 5d727a17..28ea37c1 100644
  int rtcGetLastTrackSenderReportTimestamp(int id, uint32_t *timestamp) {
  	return wrap([&] {
  		auto sender = getRtcpSrReporter(id);
-@@ -1689,6 +1726,291 @@ int rtcGetTrackRtcpSyncTimestamps(int tr, uint64_t *rtpTimestamp, uint64_t *ntpT
+@@ -1676,6 +1713,306 @@ int rtcGetTrackRtcpSyncTimestamps(int tr, uint64_t *rtpTimestamp, uint64_t *ntpT
  	});
  }
  
@@ -1295,6 +1311,20 @@ index 5d727a17..28ea37c1 100644
 +	}
 +}
 +
++int32_t RTC_API bridgeRegisterOutboundSsrc(void *token, uint32_t primarySsrc, uint32_t rtxSsrc) {
++	if (!token)
++		return RTC_ERR_INVALID;
++	auto *t = static_cast<TrackBridgeToken *>(token);
++	if (!t->track)
++		return RTC_ERR_INVALID;
++	try {
++		t->track->registerOutboundSsrc(primarySsrc, rtxSsrc);
++		return RTC_ERR_SUCCESS;
++	} catch (...) {
++		return RTC_ERR_FAILURE;
++	}
++}
++
 +static_assert(std::is_same_v<rtcNativePacketSinkFn, Track::NativePacketSinkFn>,
 +              "rtcNativePacketSinkFn calling convention/signature mismatch");
 +static_assert(std::is_same_v<rtcNativePliFn, Track::NativePliFn>,
@@ -1305,8 +1335,8 @@ index 5d727a17..28ea37c1 100644
 +              "rtcNativeNackFn calling convention/signature mismatch");
 +static_assert(sizeof(rtcRtcpReportStats) == 24,
 +              "rtcRtcpReportStats must be 24 bytes pad-free");
-+static_assert(sizeof(rtcMediaBridge) == 13 * sizeof(void *),
-+              "rtcMediaBridge must be an unversioned 13-pointer POD vtable");
++static_assert(sizeof(rtcMediaBridge) == 14 * sizeof(void *),
++              "rtcMediaBridge must be an unversioned 14-pointer POD vtable");
 +
 +const rtcMediaBridge kRtcMediaBridge = {
 +	&bridgeAcquireTrackToken,
@@ -1322,6 +1352,7 @@ index 5d727a17..28ea37c1 100644
 +	&bridgeGetRtcpSyncTimestamps,
 +	&bridgeGetRtcpReportStats,
 +	&bridgeSetHeaderExtensions,
++	&bridgeRegisterOutboundSsrc,
 +};
 +
 +} // namespace
@@ -1332,7 +1363,7 @@ index 5d727a17..28ea37c1 100644
  	return wrap([&] {
  		auto track = getTrack(tr);
 diff --git a/src/h264rtppacketizer.cpp b/src/h264rtppacketizer.cpp
-index 07bc1310..b29b6905 100644
+index 07bc131..b29b690 100644
 --- a/src/h264rtppacketizer.cpp
 +++ b/src/h264rtppacketizer.cpp
 @@ -33,7 +33,10 @@ H264RtpPacketizer::H264RtpPacketizer(Separator separator,
@@ -1348,7 +1379,7 @@ index 07bc1310..b29b6905 100644
  
  std::vector<NalUnit> H264RtpPacketizer::splitFrame(const binary &frame) {
 diff --git a/src/h265rtppacketizer.cpp b/src/h265rtppacketizer.cpp
-index 4061551c..a7c4a0dd 100644
+index 4061551..a7c4a0d 100644
 --- a/src/h265rtppacketizer.cpp
 +++ b/src/h265rtppacketizer.cpp
 @@ -33,7 +33,10 @@ H265RtpPacketizer::H265RtpPacketizer(NalUnit::Separator separator,
@@ -1364,7 +1395,7 @@ index 4061551c..a7c4a0dd 100644
  
  std::vector<H265NalUnit> H265RtpPacketizer::splitFrame(const binary &frame) {
 diff --git a/src/impl/dtlssrtptransport.cpp b/src/impl/dtlssrtptransport.cpp
-index 2325c91f..b386f030 100644
+index 2325c91..b386f03 100644
 --- a/src/impl/dtlssrtptransport.cpp
 +++ b/src/impl/dtlssrtptransport.cpp
 @@ -102,7 +102,7 @@ bool DtlsSrtpTransport::sendMedia(message_ptr message) {
@@ -1377,10 +1408,10 @@ index 2325c91f..b386f030 100644
  			if (err == srtp_err_status_replay_fail)
  				throw std::runtime_error("Outgoing SRTCP packet is a replay");
 diff --git a/src/impl/peerconnection.cpp b/src/impl/peerconnection.cpp
-index b554bfdb..491b73da 100644
+index 930f10e..1dc174f 100644
 --- a/src/impl/peerconnection.cpp
 +++ b/src/impl/peerconnection.cpp
-@@ -695,9 +695,12 @@ void PeerConnection::dispatchMedia([[maybe_unused]] message_ptr message) {
+@@ -628,9 +628,12 @@ void PeerConnection::dispatchMedia([[maybe_unused]] message_ptr message) {
  					if (header->payloadType() == 206 && header->reportCount() == 15 &&
  						length >= sizeof(RtcpRemb)) {
  						auto remb = reinterpret_cast<RtcpRemb *>(header);
@@ -1396,7 +1427,7 @@ index b554bfdb..491b73da 100644
  					} else if (header->payloadType() == 206 && rtcpfb->header.reportCount() == 4 &&
  						length >= sizeof(RtcpFir)) {
  						// RFC 5104 FIR (PT=206, FMT=4): have variable number FCIs which is determined by
-@@ -731,10 +734,16 @@ void PeerConnection::dispatchMedia([[maybe_unused]] message_ptr message) {
+@@ -664,10 +667,16 @@ void PeerConnection::dispatchMedia([[maybe_unused]] message_ptr message) {
  		}
  
  		if (!ssrcs.empty()) {
@@ -1415,7 +1446,7 @@ index b554bfdb..491b73da 100644
  				}
  			}
  			return;
-@@ -1586,4 +1595,11 @@ void PeerConnection::updateTrackSsrcCache(const Description &description) {
+@@ -1500,4 +1509,11 @@ void PeerConnection::updateTrackSsrcCache(const Description &description) {
  		    description.media(i));
  }
  
@@ -1428,10 +1459,10 @@ index b554bfdb..491b73da 100644
 +
  } // namespace rtc::impl
 diff --git a/src/impl/peerconnection.hpp b/src/impl/peerconnection.hpp
-index 5e04b977..fc1749e4 100644
+index 7b54cf8..e700466 100644
 --- a/src/impl/peerconnection.hpp
 +++ b/src/impl/peerconnection.hpp
-@@ -96,6 +96,7 @@ struct PeerConnection : std::enable_shared_from_this<PeerConnection> {
+@@ -95,6 +95,7 @@ struct PeerConnection : std::enable_shared_from_this<PeerConnection> {
  
  	void flushPendingDataChannels();
  	void flushPendingTracks();
@@ -1440,7 +1471,7 @@ index 5e04b977..fc1749e4 100644
  	bool changeState(State newState);
  	bool changeIceState(IceState newState);
 diff --git a/src/impl/track.cpp b/src/impl/track.cpp
-index b30494c3..d648c0d2 100644
+index b30494c..67ba072 100644
 --- a/src/impl/track.cpp
 +++ b/src/impl/track.cpp
 @@ -11,9 +11,41 @@
@@ -1682,7 +1713,7 @@ index b30494c3..d648c0d2 100644
  bool Track::outgoing(message_ptr message) {
  	if (mIsClosed)
  		throw std::runtime_error("Track is closed");
-@@ -232,8 +422,336 @@ void Track::setMediaHandler(shared_ptr<MediaHandler> handler) {
+@@ -232,8 +422,393 @@ void Track::setMediaHandler(shared_ptr<MediaHandler> handler) {
  		mMediaHandler = handler;
  	}
  
@@ -1704,6 +1735,7 @@ index b30494c3..d648c0d2 100644
 +	SSRC rtxSsrc = 0;
 +	int32_t rtxPt = -1;
 +	bool nativeRtx = false;
++	std::vector<SSRC> extraOutboundSsrcs;
 +	{
 +		std::lock_guard lock(mNativeCb.mutex);
 +		hasRtxHint = mNativeCb.hasRtxHint;
@@ -1711,6 +1743,7 @@ index b30494c3..d648c0d2 100644
 +		rtxSsrc = mNativeCb.hintRtxSsrc;
 +		rtxPt = mNativeCb.hintRtxPayloadType;
 +		nativeRtx = mNativeCb.hintNativeRtxHandling;
++		extraOutboundSsrcs = mNativeCb.extraOutboundSsrcs;
 +	}
 +
 +	for (auto h = handler; h; h = h->next()) {
@@ -1720,6 +1753,12 @@ index b30494c3..d648c0d2 100644
 +		if (hasRtxHint) {
 +			if (auto *rxSess = dynamic_cast<RtcpReceivingSession *>(h.get())) {
 +				rxSess->setRtxReceiveHint(primarySsrc, rtxSsrc, rtxPt, nativeRtx);
++			}
++		}
++		if (!extraOutboundSsrcs.empty()) {
++			if (auto *sr = dynamic_cast<RtcpSrReporter *>(h.get())) {
++				for (SSRC ssrc : extraOutboundSsrcs)
++					sr->addAdditionalSsrc(ssrc);
 +			}
 +		}
 +	}
@@ -1795,6 +1834,43 @@ index b30494c3..d648c0d2 100644
 +#endif
 +}
 +
++void Track::registerOutboundSsrc(SSRC primarySsrc, SSRC rtxSsrc) {
++	if (primarySsrc == 0 && rtxSsrc == 0)
++		return;
++	{
++		std::lock_guard lock(mNativeCb.mutex);
++		if (primarySsrc != 0 &&
++		    std::find(mNativeCb.extraOutboundSsrcs.begin(), mNativeCb.extraOutboundSsrcs.end(),
++		              primarySsrc) == mNativeCb.extraOutboundSsrcs.end() &&
++		    mNativeCb.extraOutboundSsrcs.size() < 32) {
++			mNativeCb.extraOutboundSsrcs.push_back(primarySsrc);
++		}
++		if (rtxSsrc != 0 &&
++		    std::find(mNativeCb.extraOutboundRtxSsrcs.begin(),
++		              mNativeCb.extraOutboundRtxSsrcs.end(),
++		              rtxSsrc) == mNativeCb.extraOutboundRtxSsrcs.end() &&
++		    mNativeCb.extraOutboundRtxSsrcs.size() < 32) {
++			mNativeCb.extraOutboundRtxSsrcs.push_back(rtxSsrc);
++		}
++	}
++#if RTC_ENABLE_MEDIA
++	if (auto pc = mPeerConnection.lock()) {
++		if (primarySsrc != 0)
++			pc->registerTrackSsrc(primarySsrc, weak_from_this());
++		if (rtxSsrc != 0)
++			pc->registerTrackSsrc(rtxSsrc, weak_from_this());
++	}
++	if (primarySsrc != 0) {
++		if (auto handler = getMediaHandler()) {
++			for (auto h = handler; h; h = h->next()) {
++				if (auto *sr = dynamic_cast<RtcpSrReporter *>(h.get()))
++					sr->addAdditionalSsrc(primarySsrc);
++			}
++		}
++	}
++#endif
++}
++
 +void Track::clearNativeCallbacks() {
 +	std::unique_lock lock(mNativeCb.mutex);
 +	mNativeCb.rxTrackId = 0;
@@ -1828,6 +1904,7 @@ index b30494c3..d648c0d2 100644
 +	NativeNackFn onNack = nullptr;
 +	void *userCtx = nullptr;
 +	int32_t trackId = 0;
++	std::vector<uint32_t> localSsrcs;
 +	{
 +		std::lock_guard lock(mNativeCb.mutex);
 +		onPli = mNativeCb.onPli;
@@ -1837,6 +1914,18 @@ index b30494c3..d648c0d2 100644
 +		trackId = mNativeCb.rtcpTrackId;
 +		if (!onPli && !onRemb && !onNack)
 +			return;
++		localSsrcs.reserve(mNativeCb.extraOutboundSsrcs.size() +
++		                   mNativeCb.extraOutboundRtxSsrcs.size() + 4);
++		for (SSRC ssrc : mNativeCb.extraOutboundSsrcs) {
++			if (ssrc != 0 &&
++			    std::find(localSsrcs.begin(), localSsrcs.end(), ssrc) == localSsrcs.end())
++				localSsrcs.push_back(ssrc);
++		}
++		for (SSRC ssrc : mNativeCb.extraOutboundRtxSsrcs) {
++			if (ssrc != 0 &&
++			    std::find(localSsrcs.begin(), localSsrcs.end(), ssrc) == localSsrcs.end())
++				localSsrcs.push_back(ssrc);
++		}
 +		++mNativeCb.rtcpActiveCalls;
 +	}
 +
@@ -1848,7 +1937,6 @@ index b30494c3..d648c0d2 100644
 +	try {
 +		// Collect this track's local outbound SSRCs so shared compound RTCP fanned out
 +		// across bundled tracks never cross-talks PLI/FIR/REMB/NACK onto sibling tracks.
-+		std::vector<uint32_t> localSsrcs;
 +		for (auto ssrc : description().getSSRCs()) {
 +			if (ssrc != 0 && std::find(localSsrcs.begin(), localSsrcs.end(), ssrc) == localSsrcs.end())
 +				localSsrcs.push_back(ssrc);
@@ -1903,13 +1991,13 @@ index b30494c3..d648c0d2 100644
 +				if (onPli) {
 +					const uint32_t mediaSsrc = readBe32(buf + offset + 8);
 +					if (matchesLocalSsrc(mediaSsrc))
-+						onPli(trackId, userCtx);
++						onPli(trackId, mediaSsrc, userCtx);
 +				}
 +			} else if (pt == 206 && fmt == 4 && effectiveLen >= 20) {
 +				// RFC 5104 PSFB FIR (deduplicated per (senderSsrc, targetSsrc) seq number)
 +				if (onPli) {
 +					const uint32_t senderSsrc = readBe32(buf + offset + 4);
-+					bool fireFir = false;
++					std::vector<uint32_t> firTargets;
 +					{
 +						std::lock_guard lock(mNativeCb.mutex);
 +						for (size_t fci = offset + 12; fci + 8 <= offset + effectiveLen; fci += 8) {
@@ -1924,15 +2012,15 @@ index b30494c3..d648c0d2 100644
 +								if (mNativeCb.lastFirSeq.size() >= 64)
 +									mNativeCb.lastFirSeq.clear();
 +								mNativeCb.lastFirSeq.emplace(key, firSeq);
-+								fireFir = true;
++								firTargets.push_back(targetSsrc);
 +							} else if (it->second != firSeq) {
 +								it->second = firSeq;
-+								fireFir = true;
++								firTargets.push_back(targetSsrc);
 +							}
 +						}
 +					}
-+					if (fireFir)
-+						onPli(trackId, userCtx);
++					for (uint32_t targetSsrc : firTargets)
++						onPli(trackId, targetSsrc, userCtx);
 +				}
 +			} else if (pt == 206 && fmt == 15 && effectiveLen >= 20) {
 +				// draft-alvestrand-rmcat-remb-03 REMB
@@ -2021,10 +2109,10 @@ index b30494c3..d648c0d2 100644
  
  shared_ptr<MediaHandler> Track::getMediaHandler() {
 diff --git a/src/impl/track.hpp b/src/impl/track.hpp
-index 8f52cc0a..51dd5ad6 100644
+index 8f52cc0..462f739 100644
 --- a/src/impl/track.hpp
 +++ b/src/impl/track.hpp
-@@ -20,7 +20,20 @@
+@@ -20,7 +20,21 @@
  #endif
  
  #include <atomic>
@@ -2032,6 +2120,7 @@ index 8f52cc0a..51dd5ad6 100644
 +#include <mutex>
  #include <shared_mutex>
 +#include <unordered_map>
++#include <vector>
 +
 +#ifdef _WIN32
 +#ifdef CAPI_STDCALL
@@ -2045,14 +2134,15 @@ index 8f52cc0a..51dd5ad6 100644
  
  namespace rtc::impl {
  
-@@ -31,9 +44,29 @@ public:
+@@ -31,9 +45,31 @@ public:
  	Track(weak_ptr<PeerConnection> pc, Description::Media desc);
  	~Track();
  
 +	using NativePacketSinkFn = int32_t(RTC_IMPL_TRACK_CB_API *)(int32_t trackId,
 +	                                                            const uint8_t *data, int32_t size,
 +	                                                            void *userCtx);
-+	using NativePliFn = void(RTC_IMPL_TRACK_CB_API *)(int32_t trackId, void *userCtx);
++	using NativePliFn = void(RTC_IMPL_TRACK_CB_API *)(int32_t trackId, uint32_t mediaSsrc,
++	                                                  void *userCtx);
 +	using NativeRembFn = void(RTC_IMPL_TRACK_CB_API *)(int32_t trackId, uint32_t bitrateBps,
 +	                                                   void *userCtx);
 +	using NativeNackFn = void(RTC_IMPL_TRACK_CB_API *)(int32_t trackId, uint32_t mediaSsrc,
@@ -2070,12 +2160,13 @@ index 8f52cc0a..51dd5ad6 100644
 +	void setNativeNackPassthrough(bool bypass);
 +	void setRtxReceiveHint(SSRC primarySsrc, SSRC rtxSsrc, int32_t rtxPayloadType,
 +	                       bool nativeRtxHandling);
++	void registerOutboundSsrc(SSRC primarySsrc, SSRC rtxSsrc);
 +	void applyNativeSettingsToHandler(const shared_ptr<MediaHandler> &handler);
 +	void clearNativeCallbacks();
  
  	optional<message_variant> receive() override;
  	optional<message_variant> peek() override;
-@@ -78,6 +111,41 @@ private:
+@@ -78,6 +114,44 @@ private:
  
  	Queue<message_ptr> mRecvQueue;
  
@@ -2105,6 +2196,9 @@ index 8f52cc0a..51dd5ad6 100644
 +		SSRC hintRtxSsrc = 0;
 +		int32_t hintRtxPayloadType = -1;
 +		bool hintNativeRtxHandling = false;
++
++		std::vector<SSRC> extraOutboundSsrcs;
++		std::vector<SSRC> extraOutboundRtxSsrcs;
 +	};
 +
 +	NativeCallbackState mNativeCb;
@@ -2118,7 +2212,7 @@ index 8f52cc0a..51dd5ad6 100644
  
  } // namespace rtc::impl
 diff --git a/src/plihandler.cpp b/src/plihandler.cpp
-index 986d8094..cd25ee81 100644
+index 986d809..cd25ee8 100644
 --- a/src/plihandler.cpp
 +++ b/src/plihandler.cpp
 @@ -17,12 +17,15 @@ PliHandler::PliHandler(std::function<void(void)> onPli) : mOnPli(onPli) {}
@@ -2139,7 +2233,7 @@ index 986d8094..cd25ee81 100644
  
  			uint8_t payload_type = header->payloadType();
 diff --git a/src/rembhandler.cpp b/src/rembhandler.cpp
-index a56139cf..99ce83a4 100644
+index a56139c..99ce83a 100644
 --- a/src/rembhandler.cpp
 +++ b/src/rembhandler.cpp
 @@ -25,11 +25,14 @@ RembHandler::RembHandler(std::function<void(unsigned int)> onRemb) : mOnRemb(onR
@@ -2168,7 +2262,7 @@ index a56139cf..99ce83a4 100644
  	}
  }
 diff --git a/src/rtcpnackresponder.cpp b/src/rtcpnackresponder.cpp
-index da33cb4d..61f33767 100644
+index da33cb4..61f3376 100644
 --- a/src/rtcpnackresponder.cpp
 +++ b/src/rtcpnackresponder.cpp
 @@ -71,6 +71,9 @@ void RtcpNackResponder::media(const Description::Media &desc) {
@@ -2234,7 +2328,7 @@ index da33cb4d..61f33767 100644
  
  message_ptr RtcpNackResponder::wrapInRtx(const message_ptr &original) {
 diff --git a/src/rtcpreceivingsession.cpp b/src/rtcpreceivingsession.cpp
-index 889d34d4..c7922bdb 100644
+index 889d34d..c7922bd 100644
 --- a/src/rtcpreceivingsession.cpp
 +++ b/src/rtcpreceivingsession.cpp
 @@ -14,6 +14,7 @@
@@ -2746,7 +2840,7 @@ index 889d34d4..c7922bdb 100644
  
  bool RtcpReceivingSession::updateSeq(uint16_t seq) {
 diff --git a/src/rtcpsrreporter.cpp b/src/rtcpsrreporter.cpp
-index c61fcdb1..4123c1cb 100644
+index c61fcdb..a916904 100644
 --- a/src/rtcpsrreporter.cpp
 +++ b/src/rtcpsrreporter.cpp
 @@ -11,7 +11,7 @@
@@ -2758,7 +2852,7 @@ index c61fcdb1..4123c1cb 100644
  #include <chrono>
  #include <cmath>
  
-@@ -27,52 +27,216 @@ void RtcpSrReporter::setNeedsToReport() {
+@@ -27,60 +27,293 @@ void RtcpSrReporter::setNeedsToReport() {
  	// Dummy
  }
  
@@ -2769,12 +2863,32 @@ index c61fcdb1..4123c1cb 100644
  
 -void RtcpSrReporter::outgoing(message_vector &messages, const message_callback &send) {
 -	if (messages.empty())
++void RtcpSrReporter::addAdditionalSsrc(SSRC ssrc) {
++	if (ssrc == 0)
++		return;
++	std::lock_guard lock(mMutex);
++	if (rtpConfig && rtpConfig->ssrc == ssrc)
++		return;
++	for (const auto &entry : mExtraSsrcs) {
++		if (entry.ssrc == ssrc)
++			return;
++	}
++	if (mExtraSsrcs.size() >= 16)
+ 		return;
++	ExtraSsrcState state{};
++	state.ssrc = ssrc;
++	mExtraSsrcs.push_back(state);
++}
+ 
+-	uint32_t timestamp = 0;
+-	for (const auto &message : messages) {
+-		if (message->type == Message::Control)
 +RtcpSrReporter::RtcpReportStats RtcpSrReporter::lastReportStats() const {
 +	RtcpReportStats out{};
 +	for (;;) {
 +		const uint32_t s1 = mReportSeq.load(std::memory_order_acquire);
 +		if ((s1 & 1u) != 0)
-+			continue;
+ 			continue;
 +		const uint32_t frac = mFractionLost.load(std::memory_order_relaxed);
 +		const int32_t cumLost = mCumulativeLost.load(std::memory_order_relaxed);
 +		const uint32_t jitter = mJitter.load(std::memory_order_relaxed);
@@ -2793,25 +2907,40 @@ index c61fcdb1..4123c1cb 100644
 +		}
 +	}
 +}
-+
+ 
+-		if (message->size() < sizeof(RtpHeader))
+-			continue;
 +void RtcpSrReporter::incoming(message_vector &messages,
 +                              [[maybe_unused]] const message_callback &send) {
 +	if (messages.empty() || !rtpConfig)
- 		return;
- 
--	uint32_t timestamp = 0;
-+	const SSRC targetSsrc = rtpConfig->ssrc;
- 	for (const auto &message : messages) {
--		if (message->type == Message::Control)
--			continue;
--
--		if (message->size() < sizeof(RtpHeader))
-+		if (!message || message->type != Message::Control || message->size() < sizeof(RtcpHeader))
- 			continue;
++		return;
  
 -		auto header = reinterpret_cast<RtpHeader *>(message->data());
 -		if(header->ssrc() != rtpConfig->ssrc)
--			continue;
++	const SSRC targetSsrc = rtpConfig->ssrc;
++	std::vector<SSRC> extraSsrcs;
++	{
++		std::lock_guard lock(mMutex);
++		if (!mExtraSsrcs.empty()) {
++			extraSsrcs.reserve(mExtraSsrcs.size());
++			for (const auto &entry : mExtraSsrcs)
++				extraSsrcs.push_back(entry.ssrc);
++		}
++	}
++	auto matchesTargetSsrc = [&](SSRC ssrc) -> bool {
++		if (ssrc == targetSsrc)
++			return true;
++		for (SSRC extra : extraSsrcs) {
++			if (ssrc == extra)
++				return true;
++		}
++		return false;
++	};
++	for (const auto &message : messages) {
++		if (!message || message->type != Message::Control || message->size() < sizeof(RtcpHeader))
+ 			continue;
+ 
+-		timestamp = header->timestamp();
 +		size_t offset = 0;
 +		while (offset + sizeof(RtcpHeader) <= message->size()) {
 +			auto header = reinterpret_cast<const RtcpHeader *>(message->data() + offset);
@@ -2836,7 +2965,7 @@ index c61fcdb1..4123c1cb 100644
 +				    message->data() + offset + blocksOffset);
 +				for (size_t i = 0; i < count; ++i) {
 +					const auto &block = blocks[i];
-+					if (block.getSSRC() != targetSsrc)
++					if (!matchesTargetSsrc(block.getSSRC()))
 +						continue;
 +
 +					const uint32_t frac = static_cast<uint32_t>(block.getFractionLost());
@@ -2892,47 +3021,77 @@ index c61fcdb1..4123c1cb 100644
 +		}
 +	}
 +}
- 
--		timestamp = header->timestamp();
++
 +void RtcpSrReporter::outgoing(message_vector &messages, const message_callback &send) {
 +	if (messages.empty() || !rtpConfig)
 +		return;
- 
--		addToReport(header, message->size());
-+	bool sawMatchingPacket = false;
-+	uint32_t timestamp = 0;
-+	uint32_t packetCountSnapshot = 0;
-+	uint32_t payloadOctetsSnapshot = 0;
-+	bool shouldSend = false;
++
++	struct PendingSr {
++		SSRC ssrc = 0;
++		uint32_t timestamp = 0;
++		uint32_t packetCount = 0;
++		uint32_t payloadOctets = 0;
++	};
++
++	std::vector<PendingSr> pendingReports;
 +
 +	{
 +		std::lock_guard lock(mMutex);
++		bool sawPrimary = false;
++		uint32_t primaryTimestamp = 0;
++		std::vector<uint8_t> sawExtra(mExtraSsrcs.size(), 0);
++		std::vector<uint32_t> extraTimestamps(mExtraSsrcs.size(), 0);
++
 +		for (const auto &message : messages) {
 +			if (!message || message->type == Message::Control)
 +				continue;
 +
 +			if (message->size() < sizeof(RtpHeader) || IsRtcp(*message))
 +				continue;
-+
+ 
+-		addToReport(header, message->size());
 +			auto header = reinterpret_cast<RtpHeader *>(message->data());
-+			if (header->version() != 2 || header->ssrc() != rtpConfig->ssrc)
++			if (header->version() != 2)
 +				continue;
 +
-+			timestamp = header->timestamp();
-+			sawMatchingPacket = true;
-+
-+			addToReport(header, message->size());
++			const SSRC pktSsrc = header->ssrc();
++			if (pktSsrc == rtpConfig->ssrc) {
++				primaryTimestamp = header->timestamp();
++				sawPrimary = true;
++				addToReport(header, message->size());
++			} else if (!mExtraSsrcs.empty()) {
++				for (size_t i = 0; i < mExtraSsrcs.size(); ++i) {
++					if (mExtraSsrcs[i].ssrc == pktSsrc) {
++						mExtraSsrcs[i].packetCount += 1;
++						mExtraSsrcs[i].payloadOctets +=
++						    computePayloadOctets(header, message->size());
++						extraTimestamps[i] = header->timestamp();
++						sawExtra[i] = 1;
++						break;
++					}
++				}
++			}
 +		}
 +
-+		if (sawMatchingPacket) {
-+			auto now = std::chrono::steady_clock::now();
++		const auto now = std::chrono::steady_clock::now();
++		if (sawPrimary) {
 +			if (!mHasReported || now >= mLastReportTime + 1s) {
 +				mHasReported = true;
 +				mLastReportTime = now;
-+				mLastReportedTimestamp.store(timestamp, std::memory_order_release);
-+				packetCountSnapshot = mPacketCount;
-+				payloadOctetsSnapshot = mPayloadOctets;
-+				shouldSend = true;
++				mLastReportedTimestamp.store(primaryTimestamp, std::memory_order_release);
++				pendingReports.push_back(
++				    PendingSr{rtpConfig->ssrc, primaryTimestamp, mPacketCount, mPayloadOctets});
++			}
++		}
++		for (size_t i = 0; i < mExtraSsrcs.size(); ++i) {
++			if (!sawExtra[i])
++				continue;
++			auto &extra = mExtraSsrcs[i];
++			if (!extra.hasReported || now >= extra.lastReportTime + 1s) {
++				extra.hasReported = true;
++				extra.lastReportTime = now;
++				pendingReports.push_back(PendingSr{extra.ssrc, extraTimestamps[i],
++				                                   extra.packetCount, extra.payloadOctets});
 +			}
 +		}
  	}
@@ -2942,28 +3101,24 @@ index c61fcdb1..4123c1cb 100644
 -		send(getSenderReport(timestamp));
 -		mLastReportedTimestamp = timestamp;
 -		mLastReportTime = now;
-+	if (shouldSend) {
-+		send(getSenderReport(timestamp, packetCountSnapshot, payloadOctetsSnapshot));
++	for (const auto &sr : pendingReports) {
++		send(getSenderReport(sr.ssrc, sr.timestamp, sr.packetCount, sr.payloadOctets));
  	}
  }
  
- void RtcpSrReporter::addToReport(RtpHeader *header, size_t size) {
- 	mPacketCount += 1;
--	assert(!header->padding());
--	mPayloadOctets += uint32_t(size - header->getSize());
-+
++uint32_t RtcpSrReporter::computePayloadOctets(const RtpHeader *header, size_t size) {
 +	size_t headerSize = header->getSize();
 +	if (headerSize > size)
-+		return;
++		return 0;
 +
 +	if (header->extension()) {
 +		if (headerSize + sizeof(RtpExtensionHeader) > size)
-+			return;
++			return 0;
 +		auto ext = reinterpret_cast<const RtpExtensionHeader *>(
 +		    reinterpret_cast<const uint8_t *>(header) + headerSize);
 +		size_t extSize = sizeof(RtpExtensionHeader) + ext->getSize();
 +		if (extSize > size - headerSize)
-+			return;
++			return 0;
 +		headerSize += extSize;
 +	}
 +
@@ -2977,11 +3132,18 @@ index c61fcdb1..4123c1cb 100644
 +		}
 +	}
 +
-+	mPayloadOctets += static_cast<uint32_t>(payloadSize);
++	return static_cast<uint32_t>(payloadSize);
++}
++
+ void RtcpSrReporter::addToReport(RtpHeader *header, size_t size) {
+ 	mPacketCount += 1;
+-	assert(!header->padding());
+-	mPayloadOctets += uint32_t(size - header->getSize());
++	mPayloadOctets += computePayloadOctets(header, size);
  }
  
 -message_ptr RtcpSrReporter::getSenderReport(uint32_t timestamp) {
-+message_ptr RtcpSrReporter::getSenderReport(uint32_t timestamp, uint32_t packetCount,
++message_ptr RtcpSrReporter::getSenderReport(SSRC ssrc, uint32_t timestamp, uint32_t packetCount,
 +                                            uint32_t payloadOctets) {
 +	const size_t cnameLen = std::min<size_t>(rtpConfig->cname.size(), 0xFFu);
 +	const string cname = rtpConfig->cname.substr(0, cnameLen);
@@ -2994,13 +3156,15 @@ index c61fcdb1..4123c1cb 100644
  	sr->setRtpTimestamp(timestamp);
 -	sr->setPacketCount(mPacketCount);
 -	sr->setOctetCount(mPayloadOctets);
+-	sr->preparePacket(rtpConfig->ssrc, 0);
 +	sr->setPacketCount(packetCount);
 +	sr->setOctetCount(payloadOctets);
- 	sr->preparePacket(rtpConfig->ssrc, 0);
++	sr->preparePacket(ssrc, 0);
  
  	auto sdes = reinterpret_cast<RtcpSdes *>(msg->data() + srSize);
-@@ -80,7 +244,7 @@ message_ptr RtcpSrReporter::getSenderReport(uint32_t timestamp) {
- 	chunk->setSSRC(rtpConfig->ssrc);
+ 	auto chunk = sdes->getChunk(0);
+-	chunk->setSSRC(rtpConfig->ssrc);
++	chunk->setSSRC(ssrc);
  	auto item = chunk->getItem(0);
  	item->type = 1;
 -	item->setText(rtpConfig->cname);
@@ -3009,7 +3173,7 @@ index c61fcdb1..4123c1cb 100644
  
  	return msg;
 diff --git a/src/rtppacketizer.cpp b/src/rtppacketizer.cpp
-index b0153ac9..18b503dc 100644
+index b0153ac..18b503d 100644
 --- a/src/rtppacketizer.cpp
 +++ b/src/rtppacketizer.cpp
 @@ -11,6 +11,7 @@
@@ -3279,7 +3443,7 @@ index b0153ac9..18b503dc 100644
  			if (frameInfo->payloadType && frameInfo->payloadType != rtpConfig->payloadType)
  				continue;
 diff --git a/src/track.cpp b/src/track.cpp
-index 82946d70..be642b89 100644
+index 82946d7..d080903 100644
 --- a/src/track.cpp
 +++ b/src/track.cpp
 @@ -36,6 +36,15 @@ bool Track::send(message_variant data) { return impl()->outgoing(make_message(st
@@ -3298,7 +3462,7 @@ index 82946d70..be642b89 100644
  bool Track::isOpen() const { return impl()->isOpen(); }
  
  bool Track::isClosed() const { return impl()->isClosed(); }
-@@ -55,6 +64,22 @@ void Track::onFrame(std::function<void(binary data, FrameInfo frame)> callback)
+@@ -55,6 +64,26 @@ void Track::onFrame(std::function<void(binary data, FrameInfo frame)> callback)
  	impl()->flushPendingMessages();
  }
  
@@ -3318,10 +3482,14 @@ index 82946d70..be642b89 100644
 +	impl()->setRtxReceiveHint(primarySsrc, rtxSsrc, rtxPayloadType, nativeRtxHandling);
 +}
 +
++void Track::registerOutboundSsrc(SSRC primarySsrc, SSRC rtxSsrc) {
++	impl()->registerOutboundSsrc(primarySsrc, rtxSsrc);
++}
++
  void Track::setMediaHandler(shared_ptr<MediaHandler> handler) {
  	impl()->setMediaHandler(std::move(handler));
  }
-@@ -63,6 +88,7 @@ void Track::chainMediaHandler(shared_ptr<MediaHandler> handler) {
+@@ -63,6 +92,7 @@ void Track::chainMediaHandler(shared_ptr<MediaHandler> handler) {
  	if (auto first = impl()->getMediaHandler()) {
  		first->addToChain(handler);
  		handler->mediaChain(description());
@@ -3330,7 +3498,7 @@ index 82946d70..be642b89 100644
  		impl()->setMediaHandler(std::move(handler));
  	}
 diff --git a/src/vp8rtppacketizer.cpp b/src/vp8rtppacketizer.cpp
-index 5d5428fc..2a446b16 100644
+index 5d5428f..2a446b1 100644
 --- a/src/vp8rtppacketizer.cpp
 +++ b/src/vp8rtppacketizer.cpp
 @@ -49,59 +49,26 @@ std::vector<binary> VP8RtpPacketizer::fragment(binary frame) {
@@ -3398,7 +3566,7 @@ index 5d5428fc..2a446b16 100644
  			descriptor |= S;
  		payload[0] = std::byte(descriptor);
 diff --git a/src/vp9rtppacketizer.cpp b/src/vp9rtppacketizer.cpp
-index 11c3eec3..45262bf1 100644
+index 11c3eec..45262bf 100644
 --- a/src/vp9rtppacketizer.cpp
 +++ b/src/vp9rtppacketizer.cpp
 @@ -48,39 +48,35 @@ std::vector<binary> VP9RtpPacketizer::fragment(binary frame) {
