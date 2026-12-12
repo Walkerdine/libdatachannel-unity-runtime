@@ -1,0 +1,36 @@
+diff --git a/src/capi.cpp b/src/capi.cpp
+--- a/src/capi.cpp
++++ b/src/capi.cpp
+@@ -1296,15 +1296,26 @@ void setSSRC(Description::Media *description, uint32_t ssrc, const char *_name,
+ }
+ 
+ rtcMessage *rtcCreateOpaqueMessage(void *data, int size) {
+-	auto src = reinterpret_cast<std::byte *>(data);
+-	auto msg = new Message(src, src + size);
+-	// Downgrade the message pointer to the opaque rtcMessage* type
+-	return reinterpret_cast<rtcMessage *>(msg);
++	if (size < 0 || (!data && size > 0))
++		return nullptr;
++	try {
++		auto src = reinterpret_cast<std::byte *>(data);
++		auto msg = new Message(src, src + size);
++		// Downgrade the message pointer to the opaque rtcMessage* type
++		return reinterpret_cast<rtcMessage *>(msg);
++	} catch (...) {
++		return nullptr;
++	}
+ }
+ 
+ void rtcDeleteOpaqueMessage(rtcMessage *msg) {
+-	// Cast the opaque pointer back to it's true type before deleting
+-	delete reinterpret_cast<Message *>(msg);
++	if (!msg)
++		return;
++	try {
++		// Cast the opaque pointer back to it's true type before deleting
++		delete reinterpret_cast<Message *>(msg);
++	} catch (...) {
++	}
+ }
+ 
+ int rtcSetMediaInterceptorCallback(int pc, rtcInterceptorCallbackFunc cb) {
