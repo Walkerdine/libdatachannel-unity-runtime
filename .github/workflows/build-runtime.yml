@@ -106,7 +106,7 @@ jobs:
               Write-Host "Applied patch $PatchRel -> $RepoDir."
             }
           }
-          foreach ($p in @('patches/system-root-ca.patch', 'patches/mbedtls-win32-threading.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch', 'patches/rtp-packetizer-fixes.patch', 'patches/channel-peek-fix.patch')) {
+          foreach ($p in @('patches/system-root-ca.patch', 'patches/mbedtls-win32-threading.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch', 'patches/rtp-packetizer-fixes.patch', 'patches/channel-peek-fix.patch', 'patches/sctp-start-deadlock.patch')) {
             Apply-PatchIdempotent 'deps/libdatachannel' $p
           }
           if (-not (Test-Path 'deps/libdatachannel/deps/libjuice/src/conn_mux.c')) {
@@ -371,7 +371,7 @@ jobs:
               Write-Host "Applied patch $PatchRel -> $RepoDir."
             }
           }
-          foreach ($p in @('patches/system-root-ca.patch', 'patches/mbedtls-win32-threading.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch', 'patches/rtp-packetizer-fixes.patch', 'patches/channel-peek-fix.patch')) {
+          foreach ($p in @('patches/system-root-ca.patch', 'patches/mbedtls-win32-threading.patch', 'patches/peer-stats-c-api.patch', 'patches/ice-restart.patch', 'patches/rtp-packetizer-fixes.patch', 'patches/channel-peek-fix.patch', 'patches/sctp-start-deadlock.patch')) {
             Apply-PatchIdempotent 'deps/libdatachannel' $p
           }
           if (-not (Test-Path 'deps/libdatachannel/deps/libjuice/src/conn_mux.c')) {
@@ -638,7 +638,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/system-root-ca.patch patches/mbedtls-win32-threading.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch patches/channel-peek-fix.patch; do
+          for p in patches/system-root-ca.patch patches/mbedtls-win32-threading.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch patches/channel-peek-fix.patch patches/sctp-start-deadlock.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
@@ -827,7 +827,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/system-root-ca.patch patches/mbedtls-win32-threading.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch patches/channel-peek-fix.patch; do
+          for p in patches/system-root-ca.patch patches/mbedtls-win32-threading.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch patches/channel-peek-fix.patch patches/sctp-start-deadlock.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
@@ -1067,7 +1067,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/system-root-ca.patch patches/mbedtls-win32-threading.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch patches/channel-peek-fix.patch; do
+          for p in patches/system-root-ca.patch patches/mbedtls-win32-threading.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch patches/channel-peek-fix.patch patches/sctp-start-deadlock.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c
@@ -1277,7 +1277,7 @@ jobs:
               echo "Applied patch $2 -> $dir"
             fi
           }
-          for p in patches/system-root-ca.patch patches/mbedtls-win32-threading.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch patches/channel-peek-fix.patch; do
+          for p in patches/system-root-ca.patch patches/mbedtls-win32-threading.patch patches/peer-stats-c-api.patch patches/ice-restart.patch patches/rtp-packetizer-fixes.patch patches/channel-peek-fix.patch patches/sctp-start-deadlock.patch; do
             apply_patch deps/libdatachannel "$p"
           done
           test -f deps/libdatachannel/deps/libjuice/src/conn_mux.c

@@ -1,0 +1,14 @@
+diff --git a/src/impl/sctptransport.cpp b/src/impl/sctptransport.cpp
+index 8b81bac1..1fa5fd22 100644
+--- a/src/impl/sctptransport.cpp
++++ b/src/impl/sctptransport.cpp
+@@ -336,8 +336,8 @@ void SctpTransport::onBufferedAmount(amount_callback callback) {
+ }
+ 
+ void SctpTransport::start() {
+-	registerIncoming();
+ 	connect();
++	registerIncoming();
+ }
+ 
+ void SctpTransport::stop() { close(); }
